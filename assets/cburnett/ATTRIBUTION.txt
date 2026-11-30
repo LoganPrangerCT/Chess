@@ -1,0 +1,6 @@
+cburnett chess piece set
+=======================
+Original author: Colin M.L. Burnett
+Source: https://github.com/lichess-org/lila/tree/master/public/piece/cburnett
+License: Tri-licensed under GPLv2+, CC-BY-SA 3.0, and GFDL (per Wikimedia Commons / Colin M.L. Burnett).
+Used here as pre-rendered 128x128 PNG templates for offline chess piece recognition.

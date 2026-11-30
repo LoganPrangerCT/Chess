@@ -1,0 +1,21 @@
+# Python
+__pycache__/
+*.pyc
+.venv/
+venv/
+
+# Engines and networks (downloaded by setup_engines.py)
+engine/*
+!engine/README.md
+
+# Personal data: game library, puzzle progress, Lichess puzzle dump
+data/
+
+# Chess.com piece art is not redistributable; keep a local copy only
+assets/chesscom-neo/
+
+# OS / editor
+.DS_Store
+Thumbs.db
+.vscode/
+.idea/

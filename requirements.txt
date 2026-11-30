@@ -1,0 +1,5 @@
+chess>=1.11
+numpy>=2.0
+Pillow>=10.0
+zstandard>=0.22
+onnxruntime>=1.18

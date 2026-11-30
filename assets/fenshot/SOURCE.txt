@@ -1,0 +1,1 @@
+https://raw.githubusercontent.com/scoriiu/fenshot/8b6109470f3f63ea0c3147ad799677671f458474/packages/fenshot/model/chess-tiles-v2.onnx

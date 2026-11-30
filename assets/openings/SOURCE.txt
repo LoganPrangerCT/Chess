@@ -1,0 +1,2 @@
+ECO opening names from lichess-org/chess-openings (CC0 1.0, public domain).
+https://github.com/lichess-org/chess-openings
