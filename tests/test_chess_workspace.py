@@ -23,6 +23,21 @@ def scored_row(uci, score):
 
 
 class ChessWorkspaceTests(unittest.TestCase):
+    def test_scan_orientation_detects_black_at_bottom(self):
+        from chess_core import board_from_scan, detect_flipped
+        start = list("rnbqkbnrpppppppp" + "." * 32 + "PPPPPPPPRNBQKBNR")
+        self.assertFalse(detect_flipped(start))
+        self.assertTrue(detect_flipped(start[::-1]))
+        # A middlegame captured from Black's side (Black castled kingside, at the bottom).
+        seen = list(".K.R...R" "PPP....P" ".....P.." "....PB.Q" "...p...." ".....p.." "p.pqb..p" ".kr....r")
+        flipped = detect_flipped(seen)
+        self.assertTrue(flipped)
+        board = board_from_scan(seen, flipped, chess.BLACK)
+        self.assertEqual(board.king(chess.BLACK), chess.G8)
+        self.assertEqual(board.king(chess.WHITE), chess.G1)
+        self.assertTrue(detect_flipped(list("." * 64), default=True))
+        self.assertFalse(detect_flipped(list("." * 64), default=False))
+
     def test_analysis_candidates_rank_by_eval(self):
         from analysis import candidates
         board = chess.Board()

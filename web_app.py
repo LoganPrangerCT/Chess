@@ -19,7 +19,7 @@ from PIL import Image, UnidentifiedImageError
 import training
 from analysis import analyze, coach_check
 from bot_engine import bot_turn
-from chess_core import board_from_scan, build_board, game_outcome, position
+from chess_core import board_from_scan, build_board, game_outcome, position, detect_flipped
 from engine import LEELA
 from game_review import ArchivedGame, archive_page, replay_nodes
 from maia_engine import available as maia_available
@@ -45,13 +45,14 @@ def read_board(data):
             symbols, uncertain, aligned = scan_for_review(captured, theme)
     except (UnidentifiedImageError, Image.DecompressionBombError, binascii.Error) as exc:
         raise ValueError("The shared board frame could not be read.") from exc
-    flipped = bool(data.get("flipped"))
+    # Read orientation from the pieces themselves, so a board shown from Black's side scans correctly.
+    flipped = detect_flipped(symbols, default=bool(data.get("flipped")))
     board = board_from_scan(symbols, flipped, data.get("turn") != "black")
     flagged = [chess.square_name(63 - sq if flipped else sq) for idx in uncertain
                for sq in [chess.square(idx % 8, 7 - idx // 8)]]
     preview = BytesIO()
     aligned.save(preview, "PNG")
-    return {"position": position(board), "flagged": flagged,
+    return {"position": position(board), "flagged": flagged, "flipped": flipped,
             "capture": "data:image/png;base64," + base64.b64encode(preview.getvalue()).decode("ascii")}
 
 

@@ -148,6 +148,7 @@ async function scanBoard(turn, analyze) {
       turn, flipped:scanner.flipped, theme:$("theme").value});
     remember();
     scanner.capture = result.capture;
+    scanner.flipped = result.flipped;
     scanner.compare = false;
     scanner.moves = [];
     scanner.last = scanner.branchStart = null;

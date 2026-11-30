@@ -7,6 +7,24 @@ import chess
 APP_DIR = Path(sys.executable if getattr(sys, "frozen", False) else __file__).resolve().parent
 
 
+def detect_flipped(pieces, default=False):
+    """Guess whether a scanned board shows Black at the bottom.
+
+    ``pieces`` is 64 symbols in screenshot order (top-left first). White pawns and the
+    white king normally sit in the lower half, black ones in the upper half; kings count
+    double. Positions with no clear signal (bare or symmetric) keep ``default``.
+    """
+    score = 0.0
+    for index, symbol in enumerate(pieces):
+        weight = {"p": 1, "k": 2}.get(symbol.lower())
+        if weight:
+            toward_bottom = index // 8 - 3.5
+            score += weight * toward_bottom if symbol.isupper() else -weight * toward_bottom
+    if abs(score) < 1:
+        return default
+    return score < 0
+
+
 def board_from_scan(pieces, flipped, color):
     board = chess.Board.empty()
     for index, symbol in enumerate(reversed(pieces) if flipped else pieces):
