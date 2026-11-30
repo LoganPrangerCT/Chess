@@ -734,7 +734,6 @@ function wirePlay() {
   $("bot-analyze").onclick = () => {
     if (bot.busy) return;
     remember();
-    scanner.flagged = [];
     scanner.compare = false;
     scanner.capture = null;
     scanner.moves = [];

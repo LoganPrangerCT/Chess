@@ -400,7 +400,6 @@ main { padding: 16px 20px 22px; }
 .board .square.selected, .board .square.selected:hover:not(:disabled) { background: #4c82d6; color: #ffffff; }
 
 .board .square.last::before,
-.board .square.flagged::before,
 .board .square.in-check::before,
 .board .square.premove::before,
 .board .square.review-tint::before {
@@ -410,7 +409,6 @@ main { padding: 16px 20px 22px; }
   pointer-events: none;
 }
 .board .square.last::before { background: rgba(250, 204, 21, 0.4); box-shadow: inset 0 0 0 2px rgba(234, 179, 8, 0.75); }
-.board .square.flagged::before { border: 3px solid var(--warn); background: rgba(245, 158, 11, 0.12); }
 .board .square.in-check::before {
   background: radial-gradient(circle, rgba(239, 68, 68, 0.7) 0%, rgba(239, 68, 68, 0.22) 62%, transparent 100%);
 }

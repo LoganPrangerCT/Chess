@@ -34,8 +34,8 @@ All searches go through `engine.lines(board, budget, ...)` / `engine.score_move(
 | `bot` | Evaluation rows behind bot moves. |
 
 Node-budget analysis reuses cached searches at least as deep and wide when the position
-and move history match. Bot move selection has separate cache entries. Analysis keeps
-Leela's UCI MultiPV order. Time-based searches are never cached.
+and move history match. Bot move selection has separate cache entries. Analysis candidates are
+ranked by eval (Leela's MultiPV order breaks ties). Time-based searches are never cached.
 
 Fixed-node searches use one Leela search thread. Timed searches keep the engine's
 automatic thread count. Cached responses can return while a UCI search is running.

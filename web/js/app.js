@@ -107,7 +107,7 @@ function render() {
   $("check-badge").hidden = !position.in_check;
 
   renderScanner();
-  $("analyze").disabled = scanBusy || moveBusy || Boolean(scanning && scanner.flagged.length);
+  $("analyze").disabled = scanBusy || moveBusy;
   if (document.activeElement !== $("fen")) $("fen").value = current.pos.fen;
 
   renderBoard(current, position);
@@ -229,7 +229,7 @@ async function init() {
     initialPos = initial.position;
     appInfo = {maia: Boolean(initial.maia), maiaRange: initial.maia_range || [1100, 1900]};
     puz = makePuzzleState();
-    scanner = {...makeView(initial.position), flagged:[], moves:[], undo:[], capture:null, compare:false};
+    scanner = {...makeView(initial.position), moves:[], undo:[], capture:null, compare:false};
     bot = makeBotState(initial.position);
     for (const theme of initial.themes) $("theme").append(element("option", "", theme));
     setPage();

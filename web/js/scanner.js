@@ -4,7 +4,7 @@ let stream = null, area = null, cropDraft = null, cropStart = null, cropAction =
 let video = null;
 
 function remember() {
-  scanner.undo.push({pos:scanner.pos, flagged:scanner.flagged, capture:scanner.capture,
+  scanner.undo.push({pos:scanner.pos, capture:scanner.capture,
     compare:scanner.compare, flipped:scanner.flipped, moves:scanner.moves, last:scanner.last,
     branchStart:scanner.branchStart});
   if (scanner.undo.length > 40) scanner.undo.shift();
@@ -31,8 +31,6 @@ async function changePosition(route, data) {
     } else {
       scanner.moves = [];
       scanner.last = scanner.branchStart = null;
-      if (route === "edit") scanner.flagged = scanner.flagged.filter(s => s !== data.source && s !== data.target);
-      else if (route === "position") scanner.flagged = [];
       loadPosition(result);
     }
   } catch (error) {
@@ -150,20 +148,14 @@ async function scanBoard(turn, analyze) {
       turn, flipped:scanner.flipped, theme:$("theme").value});
     remember();
     scanner.capture = result.capture;
-    scanner.flagged = result.flagged;
-    scanner.compare = Boolean(result.flagged.length);
+    scanner.compare = false;
     scanner.moves = [];
     scanner.last = scanner.branchStart = null;
     loadPosition(result.position);
     if (page === "scanner") {
-      if (result.flagged.length) {
-        editMode(true);
-        status("Check " + result.flagged.length + " highlighted squares against the capture.");
-      } else {
-        editMode(false);
-        status("");
-        if (analyze) queueAnalysis();
-      }
+      editMode(false);
+      status("");
+      if (analyze) queueAnalysis();
     }
   } catch (error) {
     if (page === "scanner") status(error.message);
@@ -182,7 +174,6 @@ function renderScanner() {
   $("reset").disabled = !scanner.moves.length || moveBusy;
   for (const id of ["scan", "select-area", "white", "black"]) $(id).disabled = scanBusy || moveBusy;
   $("remove").setAttribute("aria-pressed", String(tool === "remove"));
-  $("confirm").hidden = !scanner.flagged.length;
   for (const button of $("palette").children) button.setAttribute("aria-pressed", String(button.dataset.piece === tool));
 }
 
@@ -260,6 +251,5 @@ function wireScanner() {
     $("palette").append(button);
   }
   $("clear").onclick = () => changePosition("position", {fen:"8/8/8/8/8/8/8/8 " + scanner.pos.turn[0] + " - - 0 1"});
-  $("confirm").onclick = () => { remember(); scanner.flagged = []; status(""); render(); };
   $("fen-form").onsubmit = event => { event.preventDefault(); changePosition("position", {fen:$("fen").value}); };
 }

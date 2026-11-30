@@ -131,7 +131,6 @@ function renderBoard(current, position) {
       targets = new Set(position.legal.filter(m => m.uci.startsWith(selectedSquare)).map(m => m.uci.slice(2, 4)));
     }
   }
-  const flagged = page === "scanner" && !current.ply ? scanner.flagged : [];
   const checkSquare = position.check_square;
   const lastMove = current === bot ? botDisplayState().last : current === review ? reviewDisplayState().last : current.last;
   const playingLive = page === "play" && bot.replay === null;
@@ -167,7 +166,6 @@ function renderBoard(current, position) {
       squareButton.classList.toggle("selected", selectedSquare === square);
       squareButton.classList.toggle("target", targets.has(square));
       squareButton.classList.toggle("occupied", Boolean(piece));
-      squareButton.classList.toggle("flagged", flagged.includes(square));
       squareButton.classList.toggle("in-check", checkSquare === square);
       const isBotVerdictSquare = Boolean(botVerdictDest && square === botVerdictDest);
       if (isPremoveSq) {
@@ -177,7 +175,7 @@ function renderBoard(current, position) {
       } else {
         squareButton.classList.toggle("last", Boolean(lastMove && (lastMove.slice(0, 2) === square || lastMove.slice(2, 4) === square)));
       }
-      squareButton.setAttribute("aria-label", square + (piece ? ", " + pieceLabel(piece) : ", empty") + (flagged.includes(square) ? ", check recognition" : ""));
+      squareButton.setAttribute("aria-label", square + (piece ? ", " + pieceLabel(piece) : ", empty"));
       const markColor = userMarks.get(square) || (page === "puzzles" ? puzzleMarkFor(square) : null);
       if (markColor) squareButton.append(element("span", "user-mark mark-" + markColor));
       if (piece) squareButton.append(pieceImage(piece));
@@ -505,10 +503,6 @@ function invalidate(current) {
 function queueAnalysis() {
   if (page === "games" || page === "play") return;
   const current = view();
-  if (current === scanner && scanner.flagged.length) {
-    status("Confirm or correct the highlighted squares before analyzing.");
-    return;
-  }
   const input = {fen:current.pos.fen, speed:$("speed").value,
     played:current === review ? review.nodes[review.index].played : null};
   pendingSearch = {current, revision:current.revision, input};

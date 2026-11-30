@@ -23,6 +23,17 @@ def scored_row(uci, score):
 
 
 class ChessWorkspaceTests(unittest.TestCase):
+    def test_analysis_candidates_rank_by_eval(self):
+        from analysis import candidates
+        board = chess.Board()
+        rows = [scored_row("e2e4", chess.engine.Cp(30)), scored_row("d2d4", chess.engine.Cp(55)),
+                scored_row("g1f3", chess.engine.Mate(3))]
+        lines = candidates(board, rows)
+        self.assertEqual([line.san for line in lines], ["Nf3", "d4", "e4"])
+        self.assertIsNone(lines[1].gap)  # no centipawn gap against a mate
+        rows = [scored_row("e2e4", chess.engine.Cp(30)), scored_row("d2d4", chess.engine.Cp(55))]
+        self.assertEqual([(line.san, line.gap) for line in candidates(board, rows)], [("d4", 0), ("e4", 25)])
+
     def test_mate_beats_large_centipawn_score(self):
         board = chess.Board("8/8/5Q2/4K2k/4R3/p7/8/8 w - - 0 1")
         mate = scored_row("e4h4", chess.engine.Mate(1))

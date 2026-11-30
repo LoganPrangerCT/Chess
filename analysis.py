@@ -25,6 +25,13 @@ class Candidate:
     white_wp: float
 
 
+_MATE_CP = 100_000
+
+
+def _eval_key(line):
+    return line.score.score(mate_score=_MATE_CP) if line.score is not None else float("-inf")
+
+
 def candidates(board, rows):
     result = []
     for row in rows[:3]:
@@ -44,6 +51,10 @@ def candidates(board, rows):
         result.append(Candidate(pv, board.san(pv[0]), score,
                                 evaluation.white() if evaluation is not None else None,
                                 row.get("depth"), None, win_percent(row, chess.WHITE)))
+    # Leela's MultiPV order follows visit counts, so a line it searched more can show a
+    # lower eval. Rank by eval so the top line is always the highest-scoring move;
+    # the stable sort keeps Leela's order between equal scores.
+    result.sort(key=_eval_key, reverse=True)
     best = result[0].score.score() if result and result[0].score is not None else None
     ranked = []
     for line in result[:3]:
