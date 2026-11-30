@@ -170,10 +170,11 @@ class PuzzleStore:
             ).fetchone()
             return {**dict(row), "pending": row["total"] - row["reviewed"]}
 
-    def recent_games(self, limit=20) -> list[dict]:
+    def recent_games(self, limit=20, source=None) -> list[dict]:
         with self._lock:
+            where, params = ("WHERE source = ?", (source, limit)) if source else ("", (limit,))
             rows = self._db.execute(
-                f"SELECT * FROM games ORDER BY {_GAME_DATE} DESC, id DESC LIMIT ?", (limit,)
+                f"SELECT * FROM games {where} ORDER BY {_GAME_DATE} DESC, id DESC LIMIT ?", params
             )
             return [self._game_dict(row) for row in rows]
 

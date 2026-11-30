@@ -446,13 +446,17 @@
             <label for="username" class="sr-only">Chess.com username</label>
             <div class="search-field">
               <svg class="icon"><use href="#i-search"/></svg>
-              <input id="username" value="ReckelssCT" required spellcheck="false" autocomplete="off" placeholder="Chess.com username">
+              <input id="username" required spellcheck="false" autocomplete="off" placeholder="Chess.com username">
             </div>
             <button class="primary" id="load-games">Load games</button>
           </form>
         </div>
+        <section id="bot-archive" class="archive" hidden>
+          <div class="archive-meta"><h2>Bot games</h2><span class="subtle" id="bot-games-status" role="status"></span></div>
+          <div id="bot-games" class="games"></div>
+        </section>
         <section class="archive">
-          <div class="archive-meta"><h2>Finished games</h2><span class="subtle" id="archive-status" role="status">Loading games…</span></div>
+          <div class="archive-meta"><h2>Chess.com games</h2><span class="subtle" id="archive-status" role="status">Enter your Chess.com username</span></div>
           <div id="games" class="games"></div>
           <button id="older" type="button" hidden>Load older games</button>
         </section>

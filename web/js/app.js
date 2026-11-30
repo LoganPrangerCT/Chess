@@ -3,9 +3,13 @@
 function setPage() {
   if (!scanner) return;
   const route = location.hash.slice(1);
-  page = route === "games" ? "games" : route === "review" && review ? "review" : route === "play" ? "play"
-    : route === "puzzles" ? "puzzles" : "scanner";
-  if (page !== "play") bot.reviewPending = null;
+  if (route === "review" && !review) {
+    // Nothing loaded to review (refresh, back/forward, or a review still running): show the game list.
+    history.replaceState(null, "", "#games");
+    return setPage();
+  }
+  page = route === "games" ? "games" : route === "review" ? "review" : route === "scanner" ? "scanner"
+    : route === "puzzles" ? "puzzles" : "play";
   if (page !== "review" && review?.retry?.busy) exitRetry();
   selectedSquare = null;
   clearAnnotations();
@@ -18,7 +22,7 @@ function setPage() {
     else link.removeAttribute("aria-current");
   }
   if (page === "games") {
-    if (!archiveStarted) loadArchive();
+    enterLibrary();
   } else {
     render();
     if (page === "scanner" && scanner.autoAnalyze) {
@@ -62,8 +66,9 @@ function render() {
 
   $("back-games").hidden = !reviewing;
   if (reviewing) {
-    $("back-games").href = review.fromBot ? "#play" : "#games";
-    $("back-games").textContent = review.fromBot ? "← Back to game" : "← Back to games";
+    const toPlay = review.fromBot && !review.fromLibrary;
+    $("back-games").href = toPlay ? "#play" : "#games";
+    $("back-games").textContent = toPlay ? "← Back to game" : "← Back to games";
   }
   $("select-area").hidden = $("scan").hidden = !scanning;
   $("new-bot-game").hidden = !playing;

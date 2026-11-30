@@ -195,6 +195,8 @@ class Handler(BaseHTTPRequestHandler):
                 return self.json(training.puzzles_overview())
             except Exception as exc:
                 return self.json({"error": str(exc)}, 503)
+        if self.path == "/api/games/bot":
+            return self.json(training.bot_games())
         if self.path == "/api/puzzles/themes":
             return self.json({"themes": training.store().themes_list()})
         if self.path == "/api/openings/families":

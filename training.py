@@ -296,6 +296,22 @@ def save_game(data):
     return {"id": game_id}
 
 
+def bot_games(limit=30):
+    """Saved Play Bot games, newest first, with what the review endpoint needs to reopen them."""
+    games = []
+    for game in store().recent_games(limit, source="bot"):
+        meta = game.get("meta") or {}
+        estimate = game.get("estimate") or {}
+        accuracy = (estimate.get("accuracy") or {}).get(game["player_color"]) if game["player_color"] else None
+        games.append({
+            "key": game["key"], "white": game["white"], "black": game["black"], "result": game["result"],
+            "player_color": game["player_color"], "moves": game["moves"], "played_at": game["played_at"],
+            "bot_rating": meta.get("bot_rating"), "time_control": meta.get("time_control"),
+            "times": meta.get("times") or [], "accuracy": accuracy, "reviewed": game["reviewed"],
+        })
+    return {"games": games}
+
+
 def puzzle_payload(puzzle):
     if not puzzle:
         return None

@@ -669,8 +669,8 @@ function redoPlayBot() {
 async function openBotReview() {
   if (!bot.moves.length || bot.busy || bot.reviewPending) return;
   const request = {gameId: bot.gameId, moves: bot.moves};
-  const isCurrent = () => bot.reviewPending === request && !bot.busy && bot.gameId === request.gameId &&
-    bot.moves === request.moves && page === "play" && location.hash === "#play";
+  // The review keeps running if you switch pages; it opens only if you're still on Play Bot.
+  const isCurrent = () => bot.reviewPending === request && bot.gameId === request.gameId && bot.moves === request.moves;
   const whiteName = bot.playerColor === "white" ? "You" : "Bot";
   const blackName = bot.playerColor === "black" ? "You" : "Bot";
   const resultStr = botResultCode();
@@ -703,9 +703,9 @@ async function openBotReview() {
       nodes: full.nodes
     });
     review.report = full;
-    location.hash = "review";
+    if (page === "play") location.hash = "review";
   } catch (error) {
-    if (isCurrent()) status(error.message);
+    if (isCurrent() && page === "play") status(error.message);
   } finally {
     if (bot.reviewPending === request) {
       bot.reviewPending = null;
