@@ -12,11 +12,15 @@ Engines: [Leela Chess Zero](https://lczero.org) for analysis and [Maia](https://
 ## Requirements
 
 - Windows 10 or 11 (macOS/Linux work if you build or install `lc0` yourself; see below)
-- [Python 3.10+](https://www.python.org/downloads/). During install, tick **"Add python.exe to PATH"**.
+- Python 3.12 (the Windows installer can install it for you using Windows Package Manager).
 - About 1 GB of free disk space (the puzzle database is about 300 MB)
 - **Optional:** an NVIDIA GPU makes the engine much faster. Without one, it uses your CPU.
 
 ## Install
+
+On Windows, download the repository using **Code → Download ZIP** on GitHub and extract the ZIP. Double-click **`Install Chess.cmd`** in the extracted folder. It installs Python 3.12 if needed, sets up the Python packages, and downloads the chess engines and networks. Then double-click **`Launch Chess.cmd`**. Internet access is required for setup. If Windows Package Manager is unavailable, install [Python 3.12](https://www.python.org/downloads/) yourself and run the installer again.
+
+For manual installation:
 
 ```powershell
 git clone https://github.com/LoganPrangerCT/Chess.git
