@@ -20,6 +20,29 @@ def played_move_row(search, board, move, rows, after_row, budget, *, terminal=Fa
     return played
 
 
+def opponent_mate_line(after, move, after_row, played_row):
+    """Return the attacker's moves from a mate in up to three, rooted after the played move."""
+    replies = after_row.get("pv", ()) if after_row else ()
+    mate = after_row["score"].pov(after.turn).mate() if replies else None
+    if mate is None:
+        played_pv = played_row.get("pv", ())
+        if not played_pv or played_pv[0] != move:
+            return []
+        mate = played_row["score"].pov(after.turn).mate()
+        replies = played_pv[1:]
+    if mate not in (1, 2, 3):
+        return []
+    cursor = after.copy(stack=False)
+    attacks = []
+    for index, reply in enumerate(replies[:2 * mate - 1]):
+        if reply not in cursor.legal_moves:
+            break
+        if index % 2 == 0:
+            attacks.append(reply.uci())
+        cursor.push(reply)
+    return attacks
+
+
 def _grade_fields(grade):
     """A review timeline item is the move plus its grade, flattened (see ARCHITECTURE.md)."""
     return {**grade.as_dict(), "tablebase": grade.tablebase}
@@ -107,12 +130,18 @@ def review_game(nodes, position_fn=position, *, search=LEELA, background=False, 
             "white_score": score_text(after_row["score"].white()),
             "white_wp": round(win_percent(after_row, chess.WHITE), 1),
             "pv": pv_moves,
+            "reply": after_row["pv"][0].uci() if after_row.get("pv") else None,
+            "reply_line": [reply.uci() for reply in after_row.get("pv", ())[:5]],
+            "mate_line": opponent_mate_line(boards[i + 1], played_move, after_row, played_row),
             "_index": i,
             "_forced": board.legal_moves.count() == 1,
             "_best_wp": win_percent(best_row, board.turn),
             "_played_wp": win_percent(played_row, board.turn),
             **_grade_fields(grade),
         }
+        mate = played_row["score"].pov(not board.turn).mate()
+        if grade.walks_into_mate and mate is not None and mate > 0:
+            item["mate_in"] = mate
         timeline.append(item)
         side_items[mover].append(item)
 

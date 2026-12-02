@@ -32,8 +32,9 @@ const shownPosition = current => {
 function canMoveOnBoard() {
   if (page === "scanner") return !moveBusy && !scanBusy && !scanner.ply;
   if (page === "review") return Boolean(review?.retry?.active && !review.retry.busy && !review.retry.trialMove);
-  if (page === "play") return bot.replay === null && !botOver();
+  if (page === "play") return bot.replay === null && !$("board").hasAttribute("data-bot-preview") && !botOver();
   if (page === "puzzles") return puzzleCanMove();
+  if (page === "coach") return coachCanMove();
   return false;
 }
 
@@ -44,7 +45,7 @@ function isPremoveMode() {
 function canPickPiece(pos, piece) {
   if (!piece) return false;
   if (page === "play") return pieceColor(piece) === bot.playerColor;
-  if ((page === "review" && review?.retry?.active) || page === "puzzles") return pieceColor(piece) === pos.turn;
+  if ((page === "review" && review?.retry?.active) || page === "puzzles" || page === "coach") return pieceColor(piece) === pos.turn;
   return true;
 }
 
@@ -113,8 +114,9 @@ function premoveTargets(pos, fromSq, color) {
   return out;
 }
 
-function renderBoard(current, position) {
+function renderBoard(current, position, botPreview = null) {
   const board = $("board");
+  board.toggleAttribute("data-bot-preview", Boolean(botPreview));
   const focused = board.contains(document.activeElement) ? document.activeElement.dataset.square : null;
   const enabledEdit = page === "scanner" && editing;
   const premoving = isPremoveMode();
@@ -122,7 +124,7 @@ function renderBoard(current, position) {
     (page === "scanner" ||
       (page === "review" && review.retry?.active && !review.retry.busy && !review.retry.trialMove) ||
       (page === "play" && canMoveOnBoard()) ||
-      (page === "puzzles" && puzzleCanMove()));
+      (page === "puzzles" && puzzleCanMove()) || (page === "coach" && coachCanMove()));
   let targets = new Set();
   if (canHighlightTargets) {
     if (premoving) {
@@ -132,11 +134,11 @@ function renderBoard(current, position) {
     }
   }
   const checkSquare = position.check_square;
-  const lastMove = current === bot ? botDisplayState().last : current === review ? reviewDisplayState().last : current.last;
-  const playingLive = page === "play" && bot.replay === null;
+  const lastMove = current === bot ? botPreview?.trial_move ?? botDisplayState().last : current === review ? reviewDisplayState().last : current.last;
+  const playingLive = page === "play" && bot.replay === null && !botPreview;
   const premove = playingLive ? bot.premove : null;
   const bestPly = page === "play" ? bot.replay ?? bot.moves.length : null;
-  const botVerdict = page === "play" && bot.insights.active ? bot.insights.verdicts.get(bestPly) : null;
+  const botVerdict = page === "play" && bot.insights.active ? botPreview ?? bot.insights.verdicts.get(bestPly) : null;
   const botVerdictCls = gradeOf(botVerdict)?.class || null;
   const showBotBadge = Boolean(
     botVerdictCls &&
@@ -163,7 +165,7 @@ function renderBoard(current, position) {
       const squareButton = element("button", "square " + ((row + col) % 2 ? "dark" : "light"));
       squareButton.type = "button";
       squareButton.dataset.square = square;
-      squareButton.classList.toggle("selected", selectedSquare === square);
+      squareButton.classList.toggle("selected", !botPreview && selectedSquare === square);
       squareButton.classList.toggle("target", targets.has(square));
       squareButton.classList.toggle("occupied", Boolean(piece));
       squareButton.classList.toggle("in-check", checkSquare === square);
@@ -176,7 +178,8 @@ function renderBoard(current, position) {
         squareButton.classList.toggle("last", Boolean(lastMove && (lastMove.slice(0, 2) === square || lastMove.slice(2, 4) === square)));
       }
       squareButton.setAttribute("aria-label", square + (piece ? ", " + pieceLabel(piece) : ", empty"));
-      const markColor = userMarks.get(square) || (page === "puzzles" ? puzzleMarkFor(square) : null);
+      const hintColor = page === "coach" && coach.hint?.hint === square ? "amber" : null;
+      const markColor = (!botPreview && userMarks.get(square)) || (page === "puzzles" ? puzzleMarkFor(square) : hintColor);
       if (markColor) squareButton.append(element("span", "user-mark mark-" + markColor));
       if (piece) squareButton.append(pieceImage(piece));
       const badgeClass = isBotVerdictSquare ? botVerdictCls : square === revDest && revCls;
@@ -197,29 +200,49 @@ function renderBoard(current, position) {
   if (page === "scanner" && $("arrows-toggle").checked && !current.ply) {
     arrowItems.push(...getAnalysisArrowItems(current));
   } else if (page === "review") {
+    const retry = review.retry?.result;
+    const beforeMove = review.tab === "review" && review.showBestArrow;
+    const hints = moveHintArrows(revMove ?? retry, beforeMove);
     if (review.tab === "analysis" && $("arrows-toggle").checked && !review.ply) {
-      arrowItems.push(...getAnalysisArrowItems(current));
-    } else if (review.tab === "review" && !review.retry?.active && !review.ply && revMove) {
-      const badMove = badMoveClasses.has(revCls);
-      if (revGrade?.best_move && (review.showBestArrow || (badMove && revGrade.best_move !== revMove.uci))) {
-        arrowItems.push({move:revGrade.best_move, color:"#7cb342", width:20, opacity:".86"});
-      }
-    } else if (review.retry?.active && review.retry.result?.responses?.length) {
-      const topResp = review.retry.result.responses[0];
-      arrowItems.push({move:topResp.move, color:"#ef4444", width:18, opacity:".82"});
+      arrowItems.push(...getAnalysisArrowItems(current).filter(arrow => !hints.some(hint => hint.move === arrow.move)));
     }
+    if (retry?.responses?.length && !retry.mate_line?.length) {
+      arrowItems.push({move:retry.responses[0].move, color:"#ef4444", width:18, opacity:".82"});
+    }
+    arrowItems.push(...hints);
   } else if (page === "puzzles") {
     arrowItems.push(...puzzleArrowItems());
+  } else if (page === "coach") {
+    arrowItems.push(...coachArrowItems());
+  } else if (page === "play" && !playingLive) {
+    arrowItems.push(...moveHintArrows(botVerdict));
   } else if (playingLive && bot.insights.active && bot.insights.ctrlHeld && !bot.busy && !botOver() && bot.pos.turn === bot.playerColor && bot.insights.top3Fen === bot.pos.fen && bot.insights.top3Lines?.length) {
     arrowItems.push(...getInsightsTop3ArrowItems());
   }
-  for (const ua of userArrows) {
-    arrowItems.push({move:ua.move, color:annotationPalette[ua.color] || annotationPalette.amber, width:18, opacity:".88"});
-  }
-  if (rightDrag && rightDrag.from !== rightDrag.to) {
-    arrowItems.push({move:rightDrag.from + rightDrag.to, color:annotationPalette[rightDrag.color] || annotationPalette.amber, width:18, opacity:".55"});
+  if (!botPreview) {
+    for (const ua of userArrows) {
+      arrowItems.push({move:ua.move, color:annotationPalette[ua.color] || annotationPalette.amber, width:18, opacity:".88"});
+    }
+    if (rightDrag && rightDrag.from !== rightDrag.to) {
+      arrowItems.push({move:rightDrag.from + rightDrag.to, color:annotationPalette[rightDrag.color] || annotationPalette.amber, width:18, opacity:".55"});
+    }
   }
   drawBoardArrows(board, current, arrowItems);
+}
+
+function moveHintArrows(verdict, beforeMove = false) {
+  const grade = gradeOf(verdict);
+  const played = verdict?.uci ?? verdict?.trial_move;
+  const arrows = [];
+  if (grade?.best_move && (beforeMove || (badMoveClasses.has(grade.class) && grade.best_move !== played))) {
+    arrows.push({move:grade.best_move, color:"#7cb342", width:20, opacity:".86"});
+  }
+  if (!beforeMove) {
+    for (const move of verdict?.mate_line ?? []) {
+      arrows.push({move, color:"#ef4444", width:18, opacity:".82"});
+    }
+  }
+  return arrows;
 }
 
 function drawBoardArrows(board, current, items) {
@@ -497,12 +520,16 @@ function invalidate(current) {
   current.revision++;
   current.analysis = null;
   current.selected = current.ply = 0;
-  selectedSquare = null;
+  if (view() === current) selectedSquare = null;
 }
 
 function queueAnalysis() {
   if (page === "games" || page === "play") return;
   const current = view();
+  if (page === "scanner" && current === scannerHome) {
+    clearTimeout(scannerAnalysisTimer);
+    scannerAnalysisTimer = null;
+  }
   const input = {fen:current.pos.fen, speed:$("speed").value,
     played:current === review ? review.nodes[review.index].played : null};
   pendingSearch = {current, revision:current.revision, input};
@@ -541,6 +568,7 @@ function playMoveChoice(uci) {
   clearAnnotations();
   if (page === "play") return playBotUserMove(uci);
   if (page === "puzzles") return playPuzzleMove(uci);
+  if (page === "coach") return playCoachMove(uci);
   if (page === "review" && review?.retry?.active) return playRetryMove(uci);
   return play(uci);
 }
@@ -581,7 +609,7 @@ function selectSquare(square) {
   const pos = shownPosition(current);
   const piece = pos.pieces[square];
   const premoving = isPremoveMode();
-  if (page === "scanner" && editing && tool) {
+  if (page === "scanner" && tool) {
     const chosen = tool;
     tool = null;
     changePosition("edit", {target:square, piece:chosen === "remove" ? null : chosen});
@@ -610,6 +638,7 @@ function flipBoard() {
 
 function wireBoard() {
   const board = $("board");
+  const stage = board.parentElement;
   board.addEventListener("click", event => {
     const square = event.target.closest("[data-square]")?.dataset.square;
     if (square && event.detail === 0) selectSquare(square);
@@ -617,26 +646,28 @@ function wireBoard() {
   board.addEventListener("contextmenu", event => {
     event.preventDefault();
   });
-  board.addEventListener("pointerdown", event => {
+  stage.addEventListener("pointerdown", event => {
+    if (board.hasAttribute("data-bot-preview")) return;
     const square = event.target.closest("[data-square]")?.dataset.square;
-    if (!square) return;
-    if (event.button === 2) {
+    const piece = event.target.closest("#palette button")?.dataset.piece;
+    if (!square && !piece) return;
+    if (event.button === 2 && square) {
       event.preventDefault();
       rightDrag = {from: square, to: square, color: pickAnnotationColor(event), pointer: event.pointerId};
-      board.setPointerCapture(event.pointerId);
+      stage.setPointerCapture(event.pointerId);
       return;
     }
-    if (event.button === 0) {
+    if (event.button === 0 && !dragging) {
       if (userArrows.length || userMarks.size) {
         clearAnnotations();
         render();
       }
-      if (!canMoveOnBoard()) return;
-      dragging = {square, x:event.clientX, y:event.clientY, pointer:event.pointerId, ghost:null};
-      board.setPointerCapture(event.pointerId);
+      if (piece ? page !== "scanner" || moveBusy || scanBusy : !canMoveOnBoard()) return;
+      dragging = {square, piece, page, current:view(), x:event.clientX, y:event.clientY, pointer:event.pointerId, ghost:null};
+      stage.setPointerCapture(event.pointerId);
     }
   });
-  board.addEventListener("pointermove", event => {
+  stage.addEventListener("pointermove", event => {
     if (rightDrag && rightDrag.pointer === event.pointerId) {
       const hovered = document.elementFromPoint(event.clientX, event.clientY)?.closest("[data-square]")?.dataset.square;
       if (hovered && hovered !== rightDrag.to) {
@@ -645,10 +676,10 @@ function wireBoard() {
       }
       return;
     }
-    if (!dragging || dragging.pointer !== event.pointerId || (page === "scanner" && tool)) return;
+    if (!dragging || dragging.pointer !== event.pointerId || dragging.page !== page || dragging.current !== view()) return;
     const current = view();
     const pos = shownPosition(current);
-    const piece = pos.pieces[dragging.square];
+    const piece = dragging.piece || pos.pieces[dragging.square];
     if (!canPickPiece(pos, piece)) return;
     if (!dragging.ghost && Math.hypot(event.clientX - dragging.x, event.clientY - dragging.y) > 5) {
       dragging.ghost = pieceImage(piece);
@@ -661,7 +692,8 @@ function wireBoard() {
       dragging.ghost.style.top = event.clientY + "px";
     }
   });
-  board.addEventListener("pointerup", event => {
+  stage.addEventListener("pointerup", event => {
+    if (page === "scanner" && scanner === scannerHome && scannerAnalysisTimer) scheduleScannerAnalysis();
     if (rightDrag && rightDrag.pointer === event.pointerId) {
       const {from, to, color} = rightDrag;
       rightDrag = null;
@@ -680,17 +712,31 @@ function wireBoard() {
       return;
     }
     if (!dragging || dragging.pointer !== event.pointerId) return;
-    const {square, ghost} = dragging;
+    const {square, piece, ghost, page:startedPage, current} = dragging;
     dragging = null;
-    const target = document.elementFromPoint(event.clientX, event.clientY)?.closest("[data-square]")?.dataset.square;
     ghost?.remove();
-    if (ghost && target && target !== square) tryMove(square, target);
-    else if (!ghost && target === square) selectSquare(square);
+    if (startedPage !== page || current !== view()) return;
+    const hovered = document.elementFromPoint(event.clientX, event.clientY);
+    const target = hovered?.closest("[data-square]")?.dataset.square;
+    if (ghost && target && target !== square) {
+      if (page === "scanner" && (piece || scanner === scannerHome)) {
+        tool = selectedSquare = null;
+        changePosition("edit", piece ? {target, piece} : {source:square, target});
+      } else {
+        tryMove(square, target);
+      }
+    } else if (!ghost && piece && hovered?.closest("#palette button")?.dataset.piece === piece) {
+      selectPalettePiece(piece);
+    } else if (!ghost && target && target === square) {
+      selectSquare(square);
+    }
   });
-  board.addEventListener("lostpointercapture", () => {
-    dragging?.ghost?.remove();
-    dragging = null;
-    if (rightDrag) {
+  stage.addEventListener("lostpointercapture", event => {
+    if (dragging?.pointer === event.pointerId) {
+      dragging.ghost?.remove();
+      dragging = null;
+    }
+    if (rightDrag?.pointer === event.pointerId) {
       rightDrag = null;
       render();
     }

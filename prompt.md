@@ -24,7 +24,7 @@ Set up the "Chess Workspace" app from https://github.com/LoganPrangerCT/Chess on
    and engine/maia/maia-1100.pb.gz through maia-1900.pb.gz (9 files).
 6. Run the tests: python -m unittest discover -s tests -t .
 7. Start the app: python web_app.py --open
-   It should open http://127.0.0.1:8765 and the header should show "Leela · GPU" or "Leela · CPU".
+   It should open http://127.0.0.1:8768 and the header should show "Leela · GPU" or "Leela · CPU".
    After that I can just double-click "Launch Chess.cmd".
 
 On macOS or Linux, the prebuilt lc0 is Windows-only: install lc0 (`brew install lc0`

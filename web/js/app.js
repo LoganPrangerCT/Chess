@@ -1,22 +1,34 @@
 "use strict";
 
+let scannerHome, botAnalysis;
+
 function setPage() {
   if (!scanner) return;
-  const route = location.hash.slice(1);
+  const [route, query] = location.hash.slice(1).split("?", 2);
   if (route === "review" && !review) {
     // Nothing loaded to review (refresh, back/forward, or a review still running): show the game list.
     history.replaceState(null, "", "#games");
     return setPage();
   }
-  page = route === "games" ? "games" : route === "review" ? "review" : route === "scanner" ? "scanner"
-    : route === "puzzles" ? "puzzles" : "play";
+  const botAnalyzing = route === "bot-analysis";
+  if (botAnalyzing && (botAnalysis?.gameId !== bot.gameId || bot.busy)) {
+    history.replaceState(null, "", "#play");
+    return setPage();
+  }
+  const wasBotAnalyzing = page === "scanner" && scanner === botAnalysis;
+  setBotAnalysisPaused(botAnalyzing);
+  const nextScanner = botAnalyzing ? botAnalysis : scannerHome;
+  if (scanner !== nextScanner) editing = false;
+  scanner = nextScanner;
+  page = route === "games" ? "games" : route === "review" ? "review" : route === "scanner" || botAnalyzing ? "scanner"
+    : route === "puzzles" || route === "coach" ? route : "play";
   if (page !== "review" && review?.retry?.busy) exitRetry();
-  selectedSquare = null;
+  tool = selectedSquare = null;
   clearAnnotations();
   status("");
   $("workspace").hidden = page === "games";
   $("library").hidden = page !== "games";
-  const navKey = page === "review" ? "games" : page;
+  const navKey = page === "review" ? "games" : botAnalyzing ? "play" : page;
   for (const link of document.querySelectorAll("[data-page]")) {
     if (link.dataset.page === navKey) link.setAttribute("aria-current", "page");
     else link.removeAttribute("aria-current");
@@ -25,11 +37,17 @@ function setPage() {
     enterLibrary();
   } else {
     render();
+    if (botAnalyzing) $("back-bot-analysis").focus({preventScroll:true});
+    else if (wasBotAnalyzing && page === "play") {
+      $(bot.replay === null ? "bot-analyze" : "bot-replay-analyze").focus({preventScroll:true});
+    }
     if (page === "scanner" && scanner.autoAnalyze) {
       scanner.autoAnalyze = false;
       queueAnalysis();
-    } else if (page === "review" && review.tab === "analysis" && !review.analysis) queueAnalysis();
+    } else if (page === "scanner" && scanner === scannerHome && !scanner.analysis) scheduleScannerAnalysis();
+    else if (page === "review" && review.tab === "analysis" && !review.analysis) queueAnalysis();
     else if (page === "puzzles") enterPuzzles();
+    else if (page === "coach") enterCoach(new URLSearchParams(query).get("game"));
   }
   window.scrollTo(0, 0);
 }
@@ -40,7 +58,9 @@ function render() {
   const reviewing = page === "review";
   const playing = page === "play";
   const scanning = page === "scanner";
+  const botAnalyzing = scanning && scanner === botAnalysis;
   const puzzling = page === "puzzles";
+  const coaching = page === "coach";
   const position = shownPosition(current);
   const replaying = playing && bot.replay !== null;
   $("status").hidden = replaying;
@@ -54,34 +74,41 @@ function render() {
     const moveNo = Math.floor(bot.moves.length / 2) + 1;
     $("subtitle").textContent = (bot.moves.length ? "Move " + moveNo : "New game") + " · You play " + sideName(bot.playerColor)
       + (bot.tc ? " · " + bot.tc.label : "");
-  } else if (puzzling) {
-    $("heading").textContent = "Puzzles";
+  } else if (puzzling || coaching) {
+    $("heading").textContent = coaching ? "Coach" : "Puzzles";
     $("subtitle").textContent = "";
   } else {
-    $("heading").textContent = "Scanner";
-    $("subtitle").textContent = area ? "Capture area " + area.w + " × " + area.h : "No capture area";
+    $("heading").textContent = botAnalyzing ? "Bot game analysis" : "Scanner";
+    $("subtitle").textContent = botAnalyzing ? (bot.clock?.running ? "Game clock paused" : "")
+      : area ? "Capture area " + area.w + " × " + area.h : "No capture area";
   }
   $("subtitle").hidden = !$("subtitle").textContent;
   $("heading").title = $("heading").textContent;
 
   $("back-games").hidden = !reviewing;
+  $("back-bot-analysis").hidden = !botAnalyzing;
   if (reviewing) {
     const toPlay = review.fromBot && !review.fromLibrary;
     $("back-games").href = toPlay ? "#play" : "#games";
     $("back-games").textContent = toPlay ? "← Back to game" : "← Back to games";
   }
-  $("select-area").hidden = $("scan").hidden = !scanning;
+  $("select-area").hidden = $("scan").hidden = !scanning || botAnalyzing;
   $("new-bot-game").hidden = !playing;
-  $("scan-panel").hidden = !scanning;
+  $("scan-panel").hidden = !scanning || botAnalyzing;
+  $("vision-model").hidden = botAnalyzing;
   $("edit-panel").hidden = !scanning || !editing;
+  $("palette").hidden = !scanning || (botAnalyzing && !editing);
   $("edit-toggle").setAttribute("aria-pressed", String(editing));
   $("bot-setup-panel").hidden = !playing;
   $("coach-section").hidden = !playing;
+  $("bot-coach-link").hidden = !playing || !botOver() || bot.moves.length < 2;
+  if (playing) $("bot-coach-link").href = "#coach?game=" + encodeURIComponent(bot.key);
+  $("personal-coach").hidden = $("personal-coach-progress").hidden = !coaching;
   $("bot-insights-panel").hidden = !(playing && bot.insights.active);
   $("bot-moves-panel").hidden = !playing;
   $("bot-insights").hidden = !playing;
   $("bot-insights").setAttribute("aria-checked", String(playing && bot.insights.active));
-  $("eval-bar-wrap").hidden = !(reviewing || (playing && $("bot-eval-toggle").checked));
+  $("eval-bar-wrap").hidden = !(scanning || reviewing || (playing && $("bot-eval-toggle").checked));
   $("review-panel").hidden = !reviewing;
   for (const id of ["puzzle-mode-panel", "puzzle-card", "puzzle-progress", "puzzle-library", "puzzle-footer"]) $(id).hidden = !puzzling;
   $("rush-panel").hidden = !(puzzling && puz.mode === "rush");
@@ -93,6 +120,7 @@ function render() {
   $("options").hidden = !showAnalysis;
   $("branch").hidden = !scanning;
   $("review-transport").hidden = !reviewing;
+  if (!coaching) $("coach-transport").hidden = true;
   $("bot-replay").hidden = !replaying;
   $("play-footer").hidden = !playing || replaying;
   $("compare").hidden = !scanning || !scanner.capture;
@@ -103,6 +131,8 @@ function render() {
     $("turn-label").textContent = replaying ? "Move replay" : botResultText();
   } else if (puzzling) {
     $("turn-label").textContent = puzzleTurnText(position);
+  } else if (coaching) {
+    $("turn-label").textContent = coachTurnText();
   } else if (reviewing && review.retry?.active) {
     $("turn-label").textContent = review.retry.busy ? "Checking retry…" : "Retry · " + sideName(position.turn) + " to move";
   } else {
@@ -128,11 +158,15 @@ function render() {
     }
   } else if (puzzling) {
     renderPuzzlePanels();
+  } else if (coaching) {
+    renderCoachPanels();
   } else {
+    const line = activeLine(current);
+    renderEvalBar(line?.white_wp, line?.white, current.flipped);
     renderAnalysis(current);
     if (!$("legal").hidden) renderLegal();
   }
-  $("progress").hidden = !(scanBusy || searchRunning || (playing && (bot.busy || (bot.insights.active && (bot.insights.verdictBusy || bot.insights.top3Busy)))) || (reviewing && (review.reviewBusy || review.retry?.busy)) || (puzzling && (puz.busy || puz.status === "loading")));
+  $("progress").hidden = !(scanBusy || searchRunning || (playing && (bot.busy || (bot.insights.active && (bot.insights.verdictBusy || bot.insights.top3Busy)))) || (reviewing && (review.reviewBusy || review.retry?.busy)) || (puzzling && (puz.busy || puz.status === "loading")) || (coaching && coach.busy));
 }
 
 async function engineState() {
@@ -189,6 +223,10 @@ function wireApp() {
       if (page === "play" && bot?.premove) bot.premove = null;
       if (page === "scanner") scanner.ply = 0;
       render();
+    } else if (page === "coach" && !inInput && !shortcut && !event.altKey && coach.feedback && !coach.spar
+        && (event.key === "ArrowLeft" || event.key === "ArrowRight")) {
+      event.preventDefault();
+      seekCoachLine(coach.step + (event.key === "ArrowLeft" ? -1 : 1));
     } else if (page === "review" && review && !inInput) {
       if (event.key === "ArrowLeft") {
         event.preventDefault();
@@ -227,6 +265,7 @@ async function init() {
   wireReview();
   wirePlay();
   wirePuzzles();
+  wireCoach();
   wireLibrary();
   wireApp();
   try {
@@ -234,7 +273,8 @@ async function init() {
     initialPos = initial.position;
     appInfo = {maia: Boolean(initial.maia), maiaRange: initial.maia_range || [1100, 1900]};
     puz = makePuzzleState();
-    scanner = {...makeView(initial.position), moves:[], undo:[], capture:null, compare:false};
+    coach = {...makeView(initialPos), step:0};
+    scanner = scannerHome = {...makeView(initial.position), moves:[], undo:[], capture:null, compare:false};
     bot = makeBotState(initial.position);
     for (const theme of initial.themes) $("theme").append(element("option", "", theme));
     setPage();

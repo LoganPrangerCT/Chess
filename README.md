@@ -35,7 +35,7 @@ Double-click **`Launch Chess.cmd`**, or run:
 python web_app.py --open
 ```
 
-The app opens at <http://127.0.0.1:8765>. It only listens on your own machine, so nobody else on your network can reach it.
+The app opens at <http://127.0.0.1:8768>. It only listens on your own machine, so nobody else on your network can reach it.
 
 The first time you open **Puzzles**, it offers to download the Lichess puzzle database (about 300 MB). Your games, puzzle progress, and rating are saved in `data/workspace.db`.
 
@@ -47,7 +47,7 @@ The first time you open **Puzzles**, it offers to download the Lichess puzzle da
 | GPU build won't start | Update your NVIDIA driver, or reinstall with the CPU build: delete `engine/`, then run `python setup_engines.py --cpu`. |
 | Force a specific lc0 backend | Set the `LC0_BACKEND` environment variable, e.g. `set LC0_BACKEND=blas` |
 | `pip` or `python` not found | Reinstall Python with **Add to PATH** ticked, or use `py -m pip install -r requirements.txt`. |
-| Port 8765 already in use | Another copy is running. `Launch Chess.cmd` opens that copy in your browser. |
+| Port 8768 already in use | `Launch Chess.cmd` opens the service using that port in your browser. |
 
 **macOS / Linux:** install lc0 (e.g. `brew install lc0`, or [build it](https://github.com/LeelaChessZero/lc0)) and copy or link the binary to `engine/lc0`. Then run `python setup_engines.py` to fetch the networks.
 

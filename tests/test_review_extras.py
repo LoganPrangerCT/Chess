@@ -1,6 +1,7 @@
 """Unit tests for review_engine extras (tablebase, book, Maia policies) and rating.estimate_rating."""
 from __future__ import annotations
 
+from functools import partial
 import unittest
 
 import chess
@@ -138,37 +139,46 @@ class TestReviewExtras(unittest.TestCase):
         self.assertEqual(result["summary"]["opening"]["family"], "Caro-Kann Defense")
 
     def test_maia_estimate_rating(self) -> None:
-        # Fewer than 4 samples -> None
-        for count in range(4):
+        # Fewer than 12 judged moves -> None
+        for count in (0, 4, 11):
             samples = [{r: 0.2 for r in rating.MAIA_RATINGS} for _ in range(count)]
             self.assertIsNone(rating.estimate_rating(samples, 75.0))
 
-        # Peak at 1100 with accuracy ~55 -> rating < 1100, chesscom < rating, bracketed by low/high
+        # Peak at 1100 -> edge="low", clamped safely, chesscom < rating, bracketed by low/high
         low_sample = {r: (0.8 if r == 1100 else 0.02) for r in rating.MAIA_RATINGS}
-        low_est = rating.estimate_rating([low_sample] * 6, 55.0)
+        low_est = rating.estimate_rating([low_sample] * 16, 55.0)
         self.assertIsNotNone(low_est)
-        self.assertLess(low_est["rating"], 1100)
+        self.assertEqual(low_est["edge"], "low")
+        self.assertLessEqual(low_est["rating"], 1125)
+        self.assertGreaterEqual(low_est["rating"], 950)
         self.assertIn("chesscom", low_est)
         self.assertLess(low_est["chesscom"], low_est["rating"])
         self.assertLessEqual(low_est["low"], low_est["rating"])
         self.assertLessEqual(low_est["rating"], low_est["high"])
+        self.assertIn("loglik", low_est)
 
-        # Peak at 1900 with accuracy 96 -> rating > 1900, bracketed by low/high
+        # Peak at 1900 -> edge="high", no wild extrapolation even with 96% accuracy
         high_sample = {r: (0.8 if r == 1900 else 0.02) for r in rating.MAIA_RATINGS}
-        high_est = rating.estimate_rating([high_sample] * 6, 96.0)
+        high_est = rating.estimate_rating([high_sample] * 16, 96.0)
         self.assertIsNotNone(high_est)
-        self.assertGreater(high_est["rating"], 1900)
+        self.assertEqual(high_est["edge"], "high")
+        self.assertGreaterEqual(high_est["rating"], 1875)
+        self.assertLessEqual(high_est["rating"], 2050)
         self.assertLessEqual(high_est["low"], high_est["rating"])
         self.assertLessEqual(high_est["rating"], high_est["high"])
 
-        # Mid-peak at 1500 with accuracy 80 -> rating between 1300 and 1700, bracketed by low/high
+        # Mid-peak at 1500 -> unaffected by misleading accuracy, poolable across games
         mid_sample = {r: (0.8 if r == 1500 else 0.02) for r in rating.MAIA_RATINGS}
-        mid_est = rating.estimate_rating([mid_sample] * 6, 80.0)
+        mid_est = rating.estimate_rating([mid_sample] * 16, 40.0)
         self.assertIsNotNone(mid_est)
-        self.assertGreaterEqual(mid_est["rating"], 1300)
-        self.assertLessEqual(mid_est["rating"], 1700)
-        self.assertLessEqual(mid_est["low"], mid_est["rating"])
-        self.assertLessEqual(mid_est["rating"], mid_est["high"])
+        self.assertIsNone(mid_est["edge"])
+        self.assertGreaterEqual(mid_est["rating"], 1400)
+        self.assertLessEqual(mid_est["rating"], 1600)
+
+        pooled = rating.pool_estimates([mid_est, mid_est])
+        self.assertIsNotNone(pooled)
+        self.assertEqual(pooled["rating"], mid_est["rating"])
+        self.assertLess(pooled["high"] - pooled["low"], mid_est["high"] - mid_est["low"] + 25)
 
     def test_review_game_skips_empty_maia_policies(self) -> None:
         # 10-ply game (5 White moves, 5 Black moves), none forced.
@@ -196,7 +206,7 @@ class TestReviewExtras(unittest.TestCase):
             lambda b: {"fen": b.fen()},
             search=Leela(lambda: engine),
             maia_policies=maia_policies,
-            estimate_fn=rating.estimate_rating,
+            estimate_fn=partial(rating.estimate_rating, min_moves=4),
         )
 
         white_est = result["summary"]["estimate"]["white"]

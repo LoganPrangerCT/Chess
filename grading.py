@@ -52,7 +52,7 @@ def is_sacrifice(board, move, pv, *, require_recapture=False):
     if len(pv) < 2 or pv[0] != move:
         return False
     after = board.copy(stack=False)
-    before_mat = _material_balance(after, board.turn)
+    before_mat = material_balance(after, board.turn)
     after.push(move)
     reply = pv[1]
     if require_recapture and (len(pv) < 3 or reply.to_square != move.to_square):
@@ -61,7 +61,7 @@ def is_sacrifice(board, move, pv, *, require_recapture=False):
         after.push(reply)
         if len(pv) >= 3 and pv[2] in after.legal_moves:
             after.push(pv[2])
-        return before_mat - _material_balance(after, board.turn) >= 2
+        return before_mat - material_balance(after, board.turn) >= 2
     return False
 
 
@@ -99,7 +99,7 @@ def _loss_class(loss):
     return "blunder"
 
 
-def _material_balance(board, color):
+def material_balance(board, color):
     return sum(_VALUES[piece.piece_type] * (1 if piece.color == color else -1)
                for piece in board.piece_map().values())
 

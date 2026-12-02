@@ -88,12 +88,13 @@ function renderReviewReport() {
     );
     const estimate = summary.estimate?.[side];
     if (estimate && report.bot?.side !== side) {
+      const prefix = estimate.edge === "low" ? "≲" : estimate.edge === "high" ? "≳" : "~";
       const perf = element("div", "rc-perf");
-      perf.append(element("span", "", "Played like"), element("strong", "", "~" + estimate.rating + " Lichess"),
+      perf.append(element("span", "", "Played like"), element("strong", "", prefix + estimate.rating + " Lichess"),
         element("span", "", estimate.chesscom != null ? "≈ " + estimate.chesscom + " Chess.com · range " + estimate.low + "–" + estimate.high
           : "range " + estimate.low + "–" + estimate.high));
       perf.title = estimate.method === "maia"
-        ? "Estimated from how likely each move is for players of each rating (Maia nets), adjusted by accuracy. Based on " + estimate.moves + " moves."
+        ? "Estimated from how likely each move is for players of each rating (Maia nets). Based on " + estimate.moves + " moves."
         : "Estimated from accuracy only (too few non-book moves for Maia).";
       card.append(perf);
     } else if (report.bot?.side !== side && summary.estimate && side in summary.estimate) {
@@ -408,8 +409,9 @@ function renderStrength(report) {
     const est = estimates[side];
     const row = element("div", "strength-row");
     const head = element("div", "strength-head");
+    const prefix = est.edge === "low" ? "≲" : est.edge === "high" ? "≳" : "~";
     head.append(element("span", "side-swatch " + side), element("strong", "", review[side] || sideName(side)),
-      element("span", "subtle", "~" + est.rating + " · " + est.moves + " moves judged"));
+      element("span", "subtle", prefix + est.rating + " · " + est.moves + " moves judged"));
     const bars = element("div", "strength-bars");
     const top = Math.max(...est.curve.map(point => point.weight)) || 1;
     for (const point of est.curve) {

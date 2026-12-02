@@ -8,6 +8,7 @@ import random
 import sqlite3
 import threading
 import time
+import zlib
 from collections import Counter
 from datetime import datetime
 from itertools import islice
@@ -20,6 +21,7 @@ from rating import update_puzzle_rating
 import chess
 import zstandard
 
+from coach_lessons import fork_explanation, move_motif
 
 DEFAULT_DB = Path(__file__).resolve().parent / "data" / "workspace.db"
 LICHESS_URL = "https://database.lichess.org/lichess_db_puzzle.csv.zst"
@@ -28,6 +30,16 @@ _DAY = 86400
 _SHORT_INTERVAL = 10 / (24 * 60)
 _COOLDOWN = 20 * 60
 _PHASES = {"opening", "middlegame", "endgame"}
+COACH_THEMES = ("allowMate", "hangPiece", "allowFork", "mateIn1", "mateIn2", "mateIn3", "fork",
+                "pin", "hangingPiece", "promotion", "castling", "development", "center")
+_COACH_OPENINGS = (
+    ("development", "e4 e5 Nf3 Nc6", "Bb5 a6 Ba4"),
+    ("development", "d4 d5 c4 e6 Nc3 Nf6", "Nf3 Be7"),
+    ("center", "e4", "e5 Nf3 Nc6"),
+    ("center", "Nf3 Nf6", "d4 d5"),
+    ("castling", "e4 e5 Nf3 Nc6 Bc4 Nf6 d3 Bc5", "O-O d6"),
+    ("castling", "d4 d5 c4 e6 Nc3 Nf6 Nf3 Be7 Bf4 O-O e3 Nbd7 Be2 c6", "O-O"),
+)
 _INITIAL_RATING = {"rating": 1200, "rd": 350, "history": []}
 _GAME_DATE = """CASE WHEN typeof(played_at) = 'text'
                     THEN unixepoch(played_at, 'subsec') ELSE played_at END"""
@@ -70,12 +82,26 @@ CREATE TABLE IF NOT EXISTS progress (
     last_at REAL NOT NULL, last_result INTEGER NOT NULL
 );
 CREATE INDEX IF NOT EXISTS progress_due ON progress(due_at) WHERE due_at IS NOT NULL;
+CREATE TABLE IF NOT EXISTS coach_progress (
+    puzzle_id TEXT PRIMARY KEY, attempts INTEGER NOT NULL, solved INTEGER NOT NULL,
+    ease REAL NOT NULL, interval_days REAL NOT NULL, due_at REAL,
+    last_at REAL NOT NULL, last_result INTEGER NOT NULL
+);
+CREATE INDEX IF NOT EXISTS coach_progress_due ON coach_progress(due_at) WHERE due_at IS NOT NULL;
 CREATE TABLE IF NOT EXISTS attempts (
     id INTEGER PRIMARY KEY, puzzle_id TEXT NOT NULL, at REAL NOT NULL,
     success INTEGER NOT NULL, mode TEXT, time_ms INTEGER, rating_before REAL,
     rating_after REAL, themes TEXT NOT NULL
 );
 CREATE INDEX IF NOT EXISTS attempts_rated ON attempts(id) WHERE rating_before IS NOT NULL;
+CREATE TABLE IF NOT EXISTS coach_game_patterns (
+    game_id INTEGER NOT NULL, theme TEXT NOT NULL, found INTEGER NOT NULL, missed INTEGER NOT NULL,
+    PRIMARY KEY (game_id, theme)
+) WITHOUT ROWID;
+CREATE TABLE IF NOT EXISTS review_cache (
+    key TEXT PRIMARY KEY, expires_at REAL NOT NULL, report BLOB NOT NULL
+);
+CREATE INDEX IF NOT EXISTS review_cache_expiry ON review_cache(expires_at);
 """
 
 
@@ -89,11 +115,45 @@ class PuzzleStore:
         with self._lock:
             self._db.execute("PRAGMA journal_mode=WAL")
             self._db.executescript(_SCHEMA)
+            if not self.get_profile("coach_progress_migrated"):
+                with self._db:
+                    self._db.execute("""INSERT OR IGNORE INTO coach_progress SELECT p.* FROM progress AS p
+                        JOIN (SELECT puzzle_id, MAX(id) AS id FROM attempts GROUP BY puzzle_id) AS latest
+                        ON latest.puzzle_id = p.puzzle_id JOIN attempts AS a ON a.id = latest.id WHERE a.mode = 'coach'""")
+                    self._set_profile("coach_progress_migrated", True)
+            with self._db:
+                self._db.executemany(_INSERT_PUZZLE, self._opening_exercises())
+
+    @staticmethod
+    def _opening_exercises():
+        for index, (theme, setup, continuation) in enumerate(_COACH_OPENINGS, 1):
+            board = chess.Board()
+            for san in setup.split():
+                board.push_san(san)
+            fen = board.fen()
+            moves = [board.push_san(san).uci() for san in continuation.split()]
+            yield (f"C-opening-{index}", "coach", fen, None, json.dumps(moves), 1200,
+                   json.dumps(["opening", theme]), "Opening practice", None, "{}")
 
     def get_profile(self, key, default=None):
         with self._lock:
             row = self._db.execute("SELECT value FROM profile WHERE key = ?", (key,)).fetchone()
             return json.loads(row["value"]) if row else default
+
+    def get_cached_review(self, key):
+        with self._lock:
+            row = self._db.execute("SELECT report FROM review_cache WHERE key = ? AND expires_at > ?",
+                                   (key, time.time())).fetchone()
+        if row:
+            return json.loads(zlib.decompress(row["report"]))
+        return None
+
+    def cache_review(self, key, report, ttl):
+        encoded = zlib.compress(json.dumps(report, separators=(",", ":")).encode())
+        now = time.time()
+        with self._lock, self._db:
+            self._db.execute("DELETE FROM review_cache WHERE expires_at <= ?", (now,))
+            self._db.execute("INSERT OR REPLACE INTO review_cache VALUES (?, ?, ?)", (key, now + ttl, encoded))
 
     def _set_profile(self, key, value):
         self._db.execute(
@@ -122,8 +182,8 @@ class PuzzleStore:
                     result = excluded.result, player_color = excluded.player_color,
                     start_fen = excluded.start_fen, played_at = COALESCE(:played_at, games.played_at),
                     meta = excluded.meta,
-                    reviewed = CASE WHEN games.moves = excluded.moves THEN games.reviewed ELSE 0 END,
-                    estimate = CASE WHEN games.moves = excluded.moves THEN games.estimate END,
+                    reviewed = CASE WHEN games.moves = excluded.moves AND games.result = excluded.result THEN games.reviewed ELSE 0 END,
+                    estimate = CASE WHEN games.moves = excluded.moves AND games.result = excluded.result THEN games.estimate END,
                     moves = excluded.moves
                 RETURNING id
                 """,
@@ -149,6 +209,11 @@ class PuzzleStore:
             row = self._db.execute("SELECT * FROM games WHERE id = ?", (game_id,)).fetchone()
             return self._game_dict(row) if row else None
 
+    def get_game_by_key(self, key):
+        with self._lock:
+            row = self._db.execute("SELECT * FROM games WHERE key = ?", (key,)).fetchone()
+            return self._game_dict(row) if row else None
+
     def unreviewed_games(self, limit=5) -> list[dict]:
         with self._lock:
             rows = self._db.execute(
@@ -162,6 +227,16 @@ class PuzzleStore:
                 "UPDATE games SET reviewed = 1, estimate = ? WHERE id = ?",
                 (json.dumps(estimate) if estimate is not None else None, game_id),
             )
+
+    def complete_review(self, game_id, moves, result, review_moves, fens, color, rating, estimate):
+        with self._lock:
+            game = self.get_game(game_id)
+            if not game or game["moves"] != moves or game["result"] != result:
+                return False
+            if color:
+                self.add_game_puzzles(game_id, review_moves, fens, color, rating_hint=rating)
+            self.mark_reviewed(game_id, estimate)
+            return True
 
     def game_stats(self) -> dict:
         with self._lock:
@@ -184,27 +259,75 @@ class PuzzleStore:
             if game is None or player_color is None:
                 return 0
             puzzles = []
+            found, missed = Counter(), Counter()
             for item in review_moves:
                 ply = item["ply"]
                 best = item.get("best_move")
                 if (
                     not ply or item["mover"] != player_color
-                    or item["class"] not in {"mistake", "miss", "blunder"}
-                    or not best or best == item["uci"]
+                    or not best or not item.get("uci")
                 ):
                     continue
                 fen = fens[ply - 1]
-                themes = tag_themes(chess.Board(fen), best, [step["move"] for step in item["pv"]])
+                board = chess.Board(fen)
+                line = [step["move"] for step in item["pv"]] or [best]
+                themes = tag_themes(board, best, line)
+                try:
+                    move = board.parse_uci(best)
+                    played = board.parse_uci(item["uci"])
+                except ValueError:
+                    continue
+                after = board.copy(stack=False)
+                after.push(move)
+                motif, _, _ = move_motif(board, move, after)
+                if "fork" not in themes and fork_explanation(board, line):
+                    themes.append("fork")
+                if motif in {"castling", "development", "center", "pin"}:
+                    themes.append(motif)
+                if board.legal_moves.count() == 1:
+                    continue
+                serious = item["class"] in {"mistake", "miss", "blunder"}
+                opening_lesson = item["class"] in {"good", "inaccuracy"} and motif in {"castling", "development", "center"}
+                if not serious and not opening_lesson:
+                    if item["class"] in {"best", "great", "brilliant", "book", "excellent"}:
+                        if played == move:
+                            found.update(set(themes) & set(COACH_THEMES))
+                        elif motif in {"development", "center", "castling", "pin"}:
+                            actual = board.copy(stack=False)
+                            actual.push(played)
+                            if move_motif(board, played, actual)[0] == motif:
+                                found[motif] += 1
+                    continue
+                if move == played:
+                    continue
+                if item.get("mate_in"):
+                    themes.append("allowMate")
+                if reply_uci := item.get("reply"):
+                    actual = board.copy(stack=False)
+                    actual.push(played)
+                    reply = chess.Move.from_uci(reply_uci)
+                    if reply in actual.legal_moves:
+                        victim = actual.piece_type_at(reply.to_square)
+                        if serious and victim and victim != chess.PAWN and not actual.is_attacked_by(board.turn, reply.to_square):
+                            themes.append("hangPiece")
+                        if serious and fork_explanation(actual, item.get("reply_line", ())):
+                            themes.append("allowFork")
+                missed.update(set(themes) & set(COACH_THEMES))
                 meta = {
                     "played": item["uci"], "played_san": item["san"], "best_san": item["best_san"],
                     "class": item["class"], "explanation": item["explanation"],
-                    "game_id": game_id, "ply": ply,
+                    "game_id": game_id, "ply": ply, "line": line, "reply": item.get("reply"),
                 }
+                if item.get("mate_in"):
+                    meta["mate_in"] = item["mate_in"]
                 puzzles.append((
                     f"G{game_id}-{ply}", "game", fen, None, json.dumps([best]),
                     rating_hint or 1200, json.dumps(themes),
                     f"{game['white']} vs {game['black']} · move {(ply + 1) // 2}", None, json.dumps(meta),
                 ))
+            self._db.execute("DELETE FROM coach_game_patterns WHERE game_id = ?", (game_id,))
+            self._db.executemany("INSERT INTO coach_game_patterns VALUES (?, ?, ?, ?)",
+                                 ((game_id, theme, found[theme], missed[theme]) for theme in found.keys() | missed.keys()))
             return self._db.executemany(_INSERT_PUZZLE, puzzles).rowcount
 
     def import_lichess(self, zst_path, *, per_bucket=6000, progress=None) -> int:
@@ -295,20 +418,22 @@ class PuzzleStore:
         puzzle["due"] = due
         return puzzle
 
-    def _due_puzzle(self, now, source=None):
+    def _due_puzzle(self, now, source=None, exclude=()):
         source_sql = "AND p.source = ?" if source else ""
+        excluded_sql = f"AND p.id NOT IN ({','.join('?' for _ in exclude)})" if exclude else ""
         return self._db.execute(
             f"""
             SELECT p.* FROM progress AS pr JOIN puzzles AS p ON p.id = pr.puzzle_id
-            WHERE pr.due_at <= ? {source_sql}
+            WHERE pr.due_at <= ? {source_sql} {excluded_sql}
             ORDER BY pr.due_at, p.id LIMIT 1
             """,
-            (now, source) if source else (now,),
+            (now, *((source,) if source else ()), *exclude),
         ).fetchone()
 
-    def _rated_candidate(self, source, available_sql, available_params, theme, target, widths):
+    def _rated_candidate(self, source, available_sql, available_params, theme, target, widths, *, coach=False):
         theme_sql = ""
         params = (source, *available_params)
+        progress_table = "coach_progress" if coach else "progress"
         if theme is not None:
             theme_sql = """AND EXISTS (SELECT 1 FROM puzzle_themes AS t
                                        WHERE t.puzzle_id = p.id AND t.theme = ?)"""
@@ -326,7 +451,7 @@ class PuzzleStore:
             for rating_sql, order, bounds in windows:
                 rows = self._db.execute(
                     f"""
-                    SELECT p.* FROM puzzles AS p LEFT JOIN progress AS pr ON pr.puzzle_id = p.id
+                    SELECT p.* FROM puzzles AS p LEFT JOIN {progress_table} AS pr ON pr.puzzle_id = p.id
                     WHERE p.source = ? {available_sql} {theme_sql} AND {rating_sql}
                     ORDER BY p.rating {order} LIMIT 200
                     """,
@@ -347,7 +472,7 @@ class PuzzleStore:
         with self._lock:
             if mode in {"due", "mine"} or (mode == "adaptive" and random.random() < 0.45):
                 source = "game" if mode == "mine" else None
-                due = self._due_puzzle(now, source)
+                due = self._due_puzzle(now, source, excluded if mode == "adaptive" else ())
                 if due is not None or mode == "due":
                     return self._puzzle_dict(due, due=True)
 
@@ -386,6 +511,88 @@ class PuzzleStore:
     def _has_lichess(self):
         return self._db.execute("SELECT 1 FROM puzzles WHERE source = 'lichess' LIMIT 1").fetchone() is not None
 
+    def _has_lichess_theme(self, theme):
+        return self._db.execute(
+            """SELECT 1 FROM puzzle_themes AS t CROSS JOIN puzzles AS p
+               WHERE t.theme = ? AND p.id = t.puzzle_id AND p.source = 'lichess' LIMIT 1""", (theme,),
+        ).fetchone() is not None
+
+    def get_puzzle(self, puzzle_id):
+        with self._lock:
+            return self._puzzle_dict(self._db.execute("SELECT * FROM puzzles WHERE id = ?", (puzzle_id,)).fetchone())
+
+    def save_coach_metadata(self, puzzle_id, meta):
+        with self._lock, self._db:
+            self._db.execute("UPDATE puzzles SET meta = ? WHERE id = ? AND json_type(meta, '$.line') IS NULL",
+                             (json.dumps(meta), puzzle_id))
+
+    def coach_queue(self, theme=None, game_key=None, *, fresh=False):
+        now = time.time()
+        available = "AND (pr.last_at IS NULL OR pr.due_at <= ?)"
+        if fresh:
+            available += " AND pr.last_at IS NULL"
+        themed = "AND ? IN (SELECT theme FROM puzzle_themes WHERE puzzle_id = p.id)" if theme else ""
+        with self._lock:
+            game = self.get_game_by_key(game_key) if game_key else None
+            scoped = "AND p.id GLOB ?" if game_key else ""
+            params = (f"G{game['id'] if game else 0}-*",) if game_key else ()
+            progress = self._db.execute(
+                """SELECT COUNT(*) AS saved,
+                          COUNT(*) FILTER (WHERE pr.last_at IS NULL OR pr.due_at <= ?) AS ready,
+                          MIN(pr.due_at) FILTER (WHERE pr.due_at > ?) AS next_due
+                   FROM puzzles AS p LEFT JOIN coach_progress AS pr ON pr.puzzle_id = p.id
+                   WHERE p.source = 'game'""", (now, now),
+            ).fetchone()
+            row = self._db.execute(
+                f"""SELECT p.*, pr.due_at AS coach_due FROM puzzles AS p
+                    LEFT JOIN coach_progress AS pr ON pr.puzzle_id = p.id
+                    WHERE p.source = 'game' {available} {themed} {scoped}
+                    ORDER BY pr.due_at IS NULL, pr.due_at,
+                        json_extract(p.meta, '$.class') IN ('good', 'inaccuracy'), p.rowid DESC LIMIT 1""",
+                (now, *((theme,) if theme else ()), *params),
+            ).fetchone()
+            recovered = []
+            outcome = None
+            if game_key:
+                outcome = "pending" if not game or not game["reviewed"] else "reviewed"
+                if outcome == "reviewed" and (game["estimate"] or {}).get("error"):
+                    outcome = "failed"
+                if outcome == "reviewed":
+                    recovered = [dict(item) for item in self._db.execute(
+                        f"""SELECT p.theme, p.found, p.missed FROM coach_game_patterns AS p
+                            WHERE p.game_id = ? AND EXISTS (
+                                SELECT 1 FROM puzzle_themes AS t JOIN puzzles AS old ON old.id = t.puzzle_id
+                                JOIN games AS g ON g.id = json_extract(old.meta, '$.game_id')
+                                WHERE t.theme = p.theme AND old.source = 'game' AND g.reviewed = 1
+                                AND ({_GAME_DATE}, g.id) < (?, ?)
+                            ) ORDER BY p.missed DESC, p.found DESC, p.theme""",
+                        (game["id"], self._db.execute(f"SELECT {_GAME_DATE} FROM games WHERE id = ?", (game["id"],)).fetchone()[0], game["id"]),
+                    )]
+                else:
+                    row = None
+            focus = self.weak_themes(limit=4, require_import_match=False, coach=True)
+            chosen = theme or None
+            due = row is not None and row["coach_due"] is not None
+            if row is None and (theme or focus) and not game_key:
+                target = round(self.get_profile("puzzle_rating", _INITIAL_RATING)["rating"])
+                for motif in [theme] if theme else [item["theme"] for item in focus[:3]]:
+                    source = "coach" if motif in {"development", "center", "castling"} else "lichess"
+                    if source == "coach" or self._has_lichess_theme(motif):
+                        row = None if fresh else self._db.execute(
+                            """SELECT p.* FROM coach_progress AS pr JOIN puzzles AS p ON p.id = pr.puzzle_id
+                                WHERE p.source = ? AND pr.due_at <= ?
+                                AND ? IN (SELECT theme FROM puzzle_themes WHERE puzzle_id = p.id)
+                                ORDER BY pr.due_at, p.id LIMIT 1""", (source, now, motif),
+                        ).fetchone()
+                        due = row is not None
+                        if row is None:
+                            row = self._rated_candidate(source, available, (now,), motif, target, (120, 250), coach=True)
+                    if row is not None:
+                        chosen = motif
+                        break
+            return self._puzzle_dict(row, due=due), {**dict(progress), "focus": focus, "game_status": outcome,
+                                                     "game_patterns": recovered, "pending": self.game_stats()["pending"]}, chosen
+
     def record_result(self, puzzle_id, success, *, rated=True, time_ms=None, mode=None, themes=None) -> dict:
         with self._lock, self._db:
             self._db.execute("BEGIN IMMEDIATE")
@@ -393,7 +600,10 @@ class PuzzleStore:
             puzzle = self._db.execute(
                 "SELECT source, rating, themes FROM puzzles WHERE id = ?", (puzzle_id,)
             ).fetchone()
-            progress = self._db.execute("SELECT * FROM progress WHERE puzzle_id = ?", (puzzle_id,)).fetchone()
+            progress_table = "coach_progress" if mode == "coach" else "progress"
+            progress = self._db.execute(f"SELECT * FROM {progress_table} WHERE puzzle_id = ?", (puzzle_id,)).fetchone()
+            if mode == "coach" and progress and (progress["due_at"] or 0) > now:
+                return {"next_due": progress["due_at"]}
             attempts, solved, ease, interval = 0, 0, 2.5, 0
             if progress:
                 attempts, solved, ease, interval = (
@@ -410,11 +620,11 @@ class PuzzleStore:
             else:
                 interval = 1 if 0 < interval < 1 else _SHORT_INTERVAL
                 ease = max(1.3, ease - 0.2)
-            scheduled = attempts > solved or (puzzle is not None and puzzle["source"] == "game")
+            scheduled = mode == "coach" or attempts > solved or (puzzle is not None and puzzle["source"] == "game")
             due_at = now + interval * _DAY if scheduled else None
             self._db.execute(
-                """
-                INSERT INTO progress (puzzle_id, attempts, solved, ease, interval_days, due_at, last_at, last_result)
+                f"""
+                INSERT INTO {progress_table} (puzzle_id, attempts, solved, ease, interval_days, due_at, last_at, last_result)
                 VALUES (?, ?, ?, ?, ?, ?, ?, ?)
                 ON CONFLICT(puzzle_id) DO UPDATE SET
                     attempts = excluded.attempts, solved = excluded.solved, ease = excluded.ease,
@@ -441,10 +651,13 @@ class PuzzleStore:
                     "rating": rating, "rd": rd, "history": [*profile["history"][-59:], rating],
                 })
 
-            streak = self.get_profile("streak", 0) + 1 if success else 0
-            best_streak = max(streak, self.get_profile("best_streak", 0))
-            self._set_profile("streak", streak)
-            self._set_profile("best_streak", best_streak)
+            streak = self.get_profile("streak", 0)
+            best_streak = self.get_profile("best_streak", 0)
+            if mode != "coach":
+                streak = streak + 1 if success else 0
+                best_streak = max(streak, best_streak)
+                self._set_profile("streak", streak)
+                self._set_profile("best_streak", best_streak)
             if themes is None:
                 themes = json.loads(puzzle["themes"]) if puzzle else []
             self._db.execute(
@@ -459,11 +672,12 @@ class PuzzleStore:
                 "best_streak": best_streak, "next_due": due_at,
             }
 
-    def weak_themes(self, limit=6) -> list[dict]:
+    def weak_themes(self, limit=6, *, require_import_match=True, coach=False) -> list[dict]:
         with self._lock:
             counts = Counter()
             successes = Counter()
-            for row in self._db.execute("SELECT success, themes FROM attempts ORDER BY id DESC LIMIT 300"):
+            attempt_filter = "WHERE mode = 'coach'" if coach else "WHERE mode IS NOT 'coach'"
+            for row in self._db.execute(f"SELECT success, themes FROM attempts {attempt_filter} ORDER BY id DESC LIMIT 300"):
                 for theme in set(row["themes"].split()) - _PHASES:
                     counts[theme] += 1
                     successes[theme] += row["success"]
@@ -473,16 +687,18 @@ class PuzzleStore:
                 WHERE p.source = 'game' GROUP BY t.theme
                 """
             ))
-            imported = self._has_lichess()
+            if coach:
+                for row in self._db.execute(f"""SELECT theme, SUM(found) AS found, SUM(missed) AS missed
+                    FROM coach_game_patterns WHERE game_id IN (SELECT id FROM games WHERE reviewed = 1
+                    ORDER BY {_GAME_DATE} DESC, id DESC LIMIT 20) GROUP BY theme"""):
+                    successes[row["theme"]] += row["found"]
+                    counts[row["theme"]] += row["found"] + row["missed"]
+            imported = require_import_match and self._has_lichess()
             weaknesses = []
             for theme in (counts.keys() | game_counts.keys()) - _PHASES:
-                if imported and self._db.execute(
-                    """
-                    SELECT 1 FROM puzzle_themes AS t CROSS JOIN puzzles AS p
-                    WHERE t.theme = ? AND p.id = t.puzzle_id AND p.source = 'lichess' LIMIT 1
-                    """,
-                    (theme,),
-                ).fetchone() is None:
+                if coach and (theme not in COACH_THEMES or not game_counts.get(theme)):
+                    continue
+                if imported and not self._has_lichess_theme(theme):
                     continue
                 rate = (successes[theme] + 2) / (counts[theme] + 3)
                 from_games = game_counts.get(theme, 0)
@@ -501,7 +717,7 @@ class PuzzleStore:
                 SELECT COUNT(*) AS total_attempts, COALESCE(SUM(success), 0) AS solved,
                        COUNT(*) FILTER (WHERE at >= ?) AS attempts_today,
                        COALESCE(SUM(success) FILTER (WHERE at >= ?), 0) AS solved_today
-                FROM attempts
+                FROM attempts WHERE mode IS NOT 'coach'
                 """,
                 (today, today),
             ).fetchone()

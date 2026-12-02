@@ -1,6 +1,7 @@
 """Leela process ownership and search budgets."""
 from collections import OrderedDict
 import os
+import re
 import subprocess
 from threading import Lock
 
@@ -10,9 +11,13 @@ import chess.engine
 from chess_core import APP_DIR
 
 ANALYSIS_TIMES = {"quick": 0.5, "standard": 1.4, "deep": 4.0}
-_NODE_BUDGETS = {"insight": 900, "insight_reply": 450, "review": 400, "background": 250, "bot": 850}
-_MULTIPV = {"insight": 3, "insight_reply": 2, "review": 2, "background": 2, "bot": 12, "bot_max": 1}
+_NODE_BUDGETS = {
+    "insight": 900, "insight_reply": 450, "review": 400, "background": 250,
+    "bot": 850, "bot_cand": 250,
+}
+_MULTIPV = {"insight": 3, "insight_reply": 2, "review": 2, "background": 2, "bot": 3, "bot_max": 1}
 _CACHE_SIZE = 4096
+_POLICY_STAT_RE = re.compile(r"^(\S+)\s+\(\s*\d+\s*\).*?\(P:\s*([\d.]+)%\)")
 
 
 def review_budget(total_plies, *, background=False):
@@ -25,7 +30,7 @@ def _limit(board, budget, *, root_move=False):
         return chess.engine.Limit(time=min(seconds, 0.6) if root_move else seconds)
     if budget == "bot_max":
         return chess.engine.Limit(time=0.8)
-    if budget == "bot" and board.legal_moves.count() == 1:
+    if budget in ("bot", "bot_cand") and board.legal_moves.count() == 1:
         return chess.engine.Limit(nodes=10)
     return chess.engine.Limit(nodes=_NODE_BUDGETS[budget])
 
@@ -68,12 +73,34 @@ def open_engine():
     try:
         engine.configure({
             **backend_options(engine), "CPuct": 1.745, "PolicyTemperature": 1.359,
-            "UCI_ShowWDL": True,
+            "UCI_ShowWDL": True, "VerboseMoveStats": True,
         })
     except Exception:
         engine.close()
         raise
     return engine
+
+
+def parse_policy_stats(board, infos):
+    """Parse lc0 VerboseMoveStats lines into a normalized {uci: prob} map."""
+    probs = {}
+    for info in infos:
+        text = info.get("string")
+        if not text:
+            continue
+        match = _POLICY_STAT_RE.match(text.strip())
+        if not match or match.group(1) == "node":
+            continue
+        try:
+            # parse_uci maps king-takes-rook castling (e1h1) to standard notation (e1g1).
+            uci = board.parse_uci(match.group(1)).uci()
+        except ValueError:
+            continue
+        probs[uci] = float(match.group(2)) / 100.0
+    total = sum(probs.values())
+    if total <= 0:
+        return {}
+    return {uci: p / total for uci, p in probs.items()}
 
 
 def ranked_rows(board, rows):
@@ -228,6 +255,29 @@ class Leela:
     def play(self, board, budget):
         limit = _limit(board, budget)
         return self._run(lambda: self._ready().play(board, limit, game=object(), options=_search_options(limit)).move)
+
+    def policy(self, board, *, game=None):
+        """Return Leela's 1-node root policy distribution {uci: prob}."""
+        if board.is_game_over() or not any(board.legal_moves):
+            return {}
+        key = ("policy", _search_position(board))
+        if (hit := self._cached(key, 1, 1)) is not None:
+            return hit
+
+        def search():
+            if (hit := self._cached(key, 1, 1)) is not None:
+                return hit
+            with self._ready().analysis(
+                board, chess.engine.Limit(nodes=1),
+                game=game if game is not None else object(),
+                options={"Threads": 1},
+            ) as analysis:
+                probs = parse_policy_stats(board, analysis)
+            if probs:
+                self._store(key, 1, 1, probs)
+            return probs
+
+        return self._run(search)
 
 
 LEELA = Leela()

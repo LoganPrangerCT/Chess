@@ -27,10 +27,10 @@ from rating import MAIA_RATINGS
 from recognition import FENSHOT, THEMES, scan_for_review
 
 ROOT = Path(__file__).resolve().parent
-PORT = 8765
+PORT = 8768
 ORIGIN = f"http://127.0.0.1:{PORT}"
 _JS_PATH = re.compile(r"/js/[a-z_]+\.js")
-_SCRIPT_ORDER = ("core", "board", "scanner", "review", "play", "puzzles", "library", "app")
+_SCRIPT_ORDER = ("core", "board", "scanner", "review", "play", "puzzles", "coach", "library", "app")
 
 
 def read_board(data):
@@ -252,6 +252,8 @@ class Handler(BaseHTTPRequestHandler):
                 "review-game": training.full_review,
                 "bot-move": bot_move,
                 "coach": coach_request,
+                "coach/next": training.coach_next,
+                "coach/answer": training.coach_answer,
                 "games/save": training.save_game,
                 "puzzles/next": training.next_puzzle,
                 "puzzles/result": training.puzzle_result,

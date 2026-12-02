@@ -1,9 +1,10 @@
 """Saved games, review jobs, imports, and training workflows."""
-from concurrent.futures import ThreadPoolExecutor
+from concurrent.futures import Future, ThreadPoolExecutor
 from io import StringIO
 from pathlib import Path
 from threading import Event, Lock, Thread
 import hashlib
+import json
 import sys
 import time
 
@@ -12,6 +13,7 @@ import chess.engine
 import chess.pgn
 
 from chess_core import build_board, position
+from coach_lessons import lesson_feedback, lesson_line, reply_feedback
 from engine import LEELA, terminal_row
 from game_review import ArchivedGame, archive_page, replay_nodes
 from grading import grade_move
@@ -20,6 +22,10 @@ from rating import MAIA_RATINGS, rating_profile
 from review_engine import review_game
 
 ROOT = Path(__file__).resolve().parent
+_REVIEW_TTL = 24 * 60 * 60
+_REVIEW_CACHE_VERSION = 2  # Bump when review output or grading changes.
+_REVIEW_LOCK = Lock()
+_REVIEWS_RUNNING = {}
 
 
 def _nodes_from_uci_list(uci_moves):
@@ -78,7 +84,7 @@ def full_review(data):
         recorded_ratings["white"] = _parse_elo_header(headers.get("WhiteElo"))
         recorded_ratings["black"] = _parse_elo_header(headers.get("BlackElo"))
 
-    reviewed = _analyze_review(nodes, recorded_draw=result == "1/2-1/2")
+    reviewed = _cached_review(nodes, recorded_draw=result == "1/2-1/2")
 
     # Every reviewed game is saved, and the player's mistakes become puzzles.
     try:
@@ -187,6 +193,40 @@ def _analyze_review(nodes, *, background=False, recorded_draw=False):
                            book=load_book(), load_extras=extras.result)
 
 
+def _cached_review(nodes, *, background=False, recorded_draw=False):
+    board = nodes[0].board()
+    identity = [_REVIEW_CACHE_VERSION, board.uci_variant, board.chess960, board.fen(), recorded_draw,
+                [node.move.uci() for node in nodes[1:]]]
+    key = hashlib.sha256(json.dumps(identity, separators=(",", ":")).encode()).hexdigest()
+    with _REVIEW_LOCK:
+        try:
+            cached = store().get_cached_review(key)
+            if cached is not None:
+                return cached
+        except Exception as exc:
+            print(f"Could not read review cache: {exc}", file=sys.stderr)
+        pending = _REVIEWS_RUNNING.get(key)
+        if pending is None:
+            current = _REVIEWS_RUNNING[key] = Future()
+    if pending is not None:
+        return pending.result()
+
+    try:
+        reviewed = _analyze_review(nodes, background=background, recorded_draw=recorded_draw)
+        try:
+            store().cache_review(key, reviewed, _REVIEW_TTL)
+        except Exception as exc:
+            print(f"Could not write review cache: {exc}", file=sys.stderr)
+        current.set_result(reviewed)
+        return reviewed
+    except BaseException as exc:
+        current.set_exception(exc)
+        raise
+    finally:
+        with _REVIEW_LOCK:
+            del _REVIEWS_RUNNING[key]
+
+
 def tablebase_verdict(board, move):
     try:
         from tablebase import judge_move
@@ -205,22 +245,16 @@ def persist_review(key, source, white, black, result, player_color, nodes, meta,
     """
     db = store()
     moves = [node.move.uci() for node in nodes[1:]]
-    if game_id is not None:
-        current = db.get_game(game_id)
-        if not current or current.get("moves") != moves or current.get("result") != result:
-            return None
-    else:
+    if game_id is None:
         game_id = db.save_game(key, source=source, white=white, black=black, result=result,
                                player_color=player_color, moves=moves, start_fen=nodes[0].board().fen(), meta=meta)
     estimate = (reviewed["summary"].get("estimate") or {}).get(player_color) if player_color else None
-    db.mark_reviewed(game_id, {"estimate": reviewed["summary"].get("estimate"),
-                               "accuracy": reviewed["summary"].get("accuracy"),
-                               "opening": reviewed["summary"].get("opening")})
-    if player_color:
-        fens = [node.board().fen() for node in nodes]
-        db.add_game_puzzles(game_id, reviewed["moves"], fens, player_color,
-                            rating_hint=estimate["rating"] if estimate else None)
-    return game_id
+    fens = [node.board().fen() for node in nodes] if player_color else ()
+    recorded = {key: reviewed["summary"].get(key) for key in ("estimate", "accuracy", "opening")}
+    if db.complete_review(game_id, moves, result, reviewed["moves"], fens, player_color,
+                          estimate["rating"] if estimate else None, recorded):
+        return game_id
+    return None
 
 
 def _review_saved_game(game):
@@ -232,10 +266,10 @@ def _review_saved_game(game):
         nodes = (parsed, *parsed.mainline())
     else:
         nodes = _nodes_from_uci_list(game["moves"])
-    if len(nodes) < 6:
+    if len(nodes) < 2:
         store().mark_reviewed(game["id"], None)
         return
-    reviewed = _analyze_review(nodes, background=True, recorded_draw=game.get("result") == "1/2-1/2")
+    reviewed = _cached_review(nodes, background=True, recorded_draw=game.get("result") == "1/2-1/2")
     persist_review(game["key"], game["source"], game["white"], game["black"], game["result"],
                    game.get("player_color"), nodes, meta, reviewed, game_id=game["id"])
 
@@ -388,8 +422,97 @@ def puzzle_check(data, *, search=LEELA):
     best_row = {**best_row, "pv": best_row.get("pv") or [best]}
     grade = grade_move(board, move, [best_row], played, tablebase=tablebase_verdict(board, move))
     payload = grade.as_dict()
+    replies = played.get("pv", ())
+    reply = replies[1].uci() if len(replies) > 1 and replies[0] == move else None
+    mate = played["score"].pov(not board.turn).mate()
     return {"ok": grade.classification in {"best", "excellent", "great", "brilliant"},
-            "loss": payload["win_loss"], "best_san": board.san(best), "grade": payload}
+            "loss": payload["win_loss"], "best_san": board.san(best), "grade": payload,
+            "reply": reply, "mate_in": mate if mate and mate > 0 else None}
+
+
+def coach_next(data):
+    from puzzles import COACH_THEMES
+
+    theme = data.get("theme")
+    if theme is not None and theme not in COACH_THEMES:
+        raise ValueError("Unknown practice pattern.")
+    game_key = data.get("game_key")
+    if game_key is not None and (not isinstance(game_key, str) or len(game_key) > 80):
+        raise ValueError("Invalid saved game.")
+    puzzle, progress, matched = store().coach_queue(theme, game_key, fresh=data.get("fresh") is True)
+    lesson = None
+    if puzzle:
+        payload = puzzle_payload(puzzle)
+        lesson = {key: payload[key] for key in ("id", "position", "color", "title", "source", "due")}
+        if puzzle["source"] == "lichess":
+            lesson["title"] = "Related practice position"
+        lesson["theme"] = matched or next((motif for motif in COACH_THEMES if motif in puzzle["themes"]), None)
+    return {"lesson": lesson, "progress": progress}
+
+
+def coach_answer(data, *, search=LEELA):
+    db = store()
+    puzzle = db.get_puzzle(str(data["id"]))
+    if not puzzle or puzzle["source"] not in {"game", "lichess", "coach"}:
+        raise ValueError("This practice position is unavailable.")
+    board = chess.Board(puzzle["fen"])
+    if puzzle["setup_move"]:
+        board.push_uci(puzzle["setup_move"])
+    best = puzzle["solution"][0]
+    meta = puzzle["meta"]
+    if puzzle["source"] == "game" and "line" not in meta:
+        # Older reviews saved only the first move. Reconstruct a continuation when Leela is available.
+        try:
+            row = search.score_move(board, board.parse_uci(best), "insight")
+            if row.get("pv") and row["pv"][0].uci() == best:
+                meta["line"] = [move.uci() for move in row["pv"][:8]]
+            if meta.get("played"):
+                past = board.copy(stack=False)
+                past.push_uci(meta["played"])
+                replies = search.lines(past, "insight_reply", multipv=1)
+                if replies:
+                    meta["reply"] = replies[0]["pv"][0].uci()
+                    mate = replies[0]["score"].pov(past.turn).mate()
+                    if mate and mate > 0:
+                        meta["mate_in"] = mate
+        except (chess.engine.EngineError, RuntimeError, TimeoutError) as exc:
+            print(f"Older coach line unavailable: {exc}", file=sys.stderr)
+        if "line" in meta:
+            db.save_coach_metadata(puzzle["id"], meta)
+    line = lesson_line(board, puzzle)
+    step = data.get("step", 0)
+    if type(step) is not int or step < 0 or step % 2 or step >= len(line):
+        raise ValueError("Invalid step in the practice line.")
+    game_test = data.get("game_test") is True
+    if game_test and step:
+        raise ValueError("A practice game tests the opening decision.")
+    cursor = board.copy(stack=False)
+    for item in line[:step]:
+        cursor.push_uci(item["move"])
+    move = cursor.parse_uci(data["move"]) if data.get("move") else None
+    if move is not None and not move:
+        raise ValueError("Choose a legal move.")
+    expected = line[step]["move"]
+    result = puzzle_check({"fen": cursor.fen(), "move": move.uci(), "best": expected}, search=search) if move else {}
+    accepted = bool(result.get("ok"))
+    san = cursor.san(move) if move else None
+    correction = reply_feedback(cursor, move, result.get("reply"), result.get("mate_in")) if move and not accepted else ""
+    if move and not accepted and not data.get("retry") and not game_test:
+        db.record_result(puzzle["id"], False, rated=False, mode="coach")
+        hint = expected[:2]
+        piece = chess.piece_name(cursor.piece_type_at(chess.parse_square(hint)))
+        return {"state": "retry", "hint": hint, "message": correction or f"{san} misses the idea.",
+                "repeated": step == 0 and move.uci() == meta.get("played"),
+                "prompt": f"Try moving the {piece} on {hint}."}
+    if accepted and move.uci() == expected and step + 2 < len(line) and not game_test:
+        return {"state": "continue", "step": step + 2, "reply": line[step + 1], "attempted": san}
+    feedback = lesson_feedback(board, puzzle, move if step == 0 else None, accepted and step == 0, line)
+    if correction:
+        feedback["insight"] = correction + " " + feedback["insight"]
+    clean = accepted and not data.get("assisted") and not data.get("retry")
+    schedule = db.record_result(puzzle["id"], clean, rated=False, mode="coach")
+    return {**feedback, "state": "done", "accepted": accepted, "clean": clean, "attempted": san,
+            "next_due": schedule["next_due"], "played": puzzle["meta"].get("played_san")}
 
 
 def _run_lichess_import():

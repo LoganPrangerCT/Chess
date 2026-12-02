@@ -8,6 +8,7 @@ import chess.engine
 import bot_engine
 import training
 import web_app
+from puzzles import PuzzleStore
 from bot_engine import _select_ranked_move
 from chess_core import build_board, game_outcome
 from engine import terminal_row
@@ -50,13 +51,35 @@ class ChessWorkspaceTests(unittest.TestCase):
         self.assertEqual([(line.san, line.gap) for line in candidates(board, rows)], [("d4", 0), ("e4", 25)])
 
     def test_mate_beats_large_centipawn_score(self):
-        board = chess.Board("8/8/5Q2/4K2k/4R3/p7/8/8 w - - 0 1")
-        mate = scored_row("e4h4", chess.engine.Mate(1))
-        tempting = scored_row("f6h4", chess.engine.Cp(11759))
+        board = chess.Board()
+        mate = scored_row("e2e4", chess.engine.Mate(3))
+        tempting = scored_row("d2d4", chess.engine.Cp(11759))
         with patch.object(bot_engine.LEELA, "lines", return_value=[tempting, mate]):
             for level in (400, 600, 2600, "max"):
                 move, _, _, _ = bot_engine.choose_bot_move(board, level, human=False)
                 self.assertEqual(move, mate["pv"][0])
+
+    def test_bot_api_takes_mate_in_one_before_sampling(self):
+        board = chess.Board("8/8/5Q2/4K2k/4R3/p7/8/8 w - - 0 1")
+        with (patch.object(bot_engine.maia_engine, "available", return_value=True),
+              patch.object(bot_engine.maia_engine.MAIA, "choose") as sample,
+              patch.object(bot_engine.LEELA, "lines") as search):
+            for position, move, sampled, san, result, white_wp in (
+                (board, "e4h4", "f6h4", "Rh4#", "1-0", 100),
+                (board.mirror(), "e5h5", "f3h5", "Rh5#", "0-1", 0),
+            ):
+                with self.subTest(turn=position.turn):
+                    sample.return_value = chess.Move.from_uci(sampled), {}
+                    mate_score = chess.engine.Mate(1 if position.turn else -1)
+                    search.return_value = [scored_row(move, mate_score), scored_row(sampled, chess.engine.Cp(0))]
+                    reply = web_app.bot_move({"fen": position.fen(), "rating": 1800})
+                    self.assertEqual(reply["move"], move)
+                    self.assertEqual(reply["san"], san)
+                    self.assertEqual(reply["position"]["outcome"]["result"], result)
+                    self.assertEqual(reply["pre_white"], str(mate_score))
+                    self.assertEqual(reply["white_wp"], white_wp)
+            sample.assert_not_called()
+            search.assert_not_called()
 
     def test_higher_levels_sample_lower_losses(self):
         rows = [scored_row(uci, chess.engine.Cp(-loss)) for uci, loss in (
@@ -138,7 +161,10 @@ class ChessWorkspaceTests(unittest.TestCase):
             '[SetUp "1"]\n[FEN "7k/5K2/6Q1/8/8/8/8/8 b - - 0 1"]\n'
             '[WhiteElo "612"]\n[BlackElo "?"]\n\n1/2-1/2'
         )
-        with (patch.object(training, "LEELA") as search,
+        db = PuzzleStore(":memory:")
+        self.addCleanup(db._db.close)
+        with (patch.object(training, "store", return_value=db),
+              patch.object(training, "LEELA") as search,
               patch.object(training, "review_extras", return_value=(None, {})),
               patch.object(training, "persist_review")):
             review = training.full_review({"pgn": pgn})

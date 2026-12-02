@@ -19,8 +19,8 @@ const clsMeta = {
   blunder:   {label:"Blunder",   symbol:"??", color:"#ef4444"}
 };
 const keyClasses = new Set(["brilliant", "great", "inaccuracy", "mistake", "miss", "blunder"]);
-const botChipClasses = new Set(["brilliant", "great", "best", "inaccuracy", "mistake", "blunder"]);
 const badMoveClasses = new Set(["inaccuracy", "mistake", "miss", "blunder"]);
+const botChipClasses = new Set(["brilliant", "great", "best", ...badMoveClasses]);
 const annotationPalette = {amber:"#f59e0b", green:"#22c55e", blue:"#3b82f6", red:"#ef4444"};
 
 const makeView = pos => ({pos, analysis:null, selected:0, ply:0, flipped:false, last:null, revision:0});
@@ -38,7 +38,7 @@ async function api(route, data) {
   return result;
 }
 
-const view = () => page === "review" ? review : page === "play" ? bot : page === "puzzles" ? puz : scanner;
+const view = () => page === "review" ? review : page === "play" ? bot : page === "puzzles" ? puz : page === "coach" ? coach : scanner;
 const sleep = ms => new Promise(resolve => setTimeout(resolve, ms));
 const status = message => { $("status").textContent = message; };
 const otherSide = side => side === "white" ? "black" : "white";

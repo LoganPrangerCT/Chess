@@ -2,39 +2,55 @@
 
 let stream = null, area = null, cropDraft = null, cropStart = null, cropAction = null;
 let video = null;
+let scannerAnalysisTimer;
 
-function remember() {
-  scanner.undo.push({pos:scanner.pos, capture:scanner.capture,
-    compare:scanner.compare, flipped:scanner.flipped, moves:scanner.moves, last:scanner.last,
-    branchStart:scanner.branchStart});
-  if (scanner.undo.length > 40) scanner.undo.shift();
+function scheduleScannerAnalysis() {
+  clearTimeout(scannerAnalysisTimer);
+  scannerAnalysisTimer = setTimeout(() => {
+    scannerAnalysisTimer = null;
+    if (page !== "scanner" || scanner !== scannerHome || $("crop-dialog").open) return;
+    if (moveBusy || scanBusy || dragging || rightDrag) scheduleScannerAnalysis();
+    else queueAnalysis();
+  }, 2000);
 }
 
-function loadPosition(pos) {
-  scanner.pos = pos;
-  invalidate(scanner);
+function remember(current = scanner) {
+  current.undo.push({pos:current.pos, capture:current.capture,
+    compare:current.compare, flipped:current.flipped, moves:current.moves, last:current.last,
+    branchStart:current.branchStart});
+  if (current.undo.length > 40) current.undo.shift();
+}
+
+function loadPosition(pos, current = scanner) {
+  current.pos = pos;
+  invalidate(current);
 }
 
 async function changePosition(route, data) {
   if (page !== "scanner" || moveBusy || scanBusy) return;
+  const current = scanner;
   moveBusy = true;
   render();
   try {
-    const result = await api(route, {fen:scanner.pos.fen, ...data});
-    remember();
+    const result = await api(route, {fen:current.pos.fen, ...data});
+    remember(current);
     if (route === "move") {
-      if (!scanner.moves.length) scanner.branchStart = scanner.pos;
-      scanner.moves = [...scanner.moves, result.san];
-      scanner.last = data.move;
-      loadPosition(result.position);
-      if (page === "scanner") queueAnalysis();
+      if (!current.moves.length) current.branchStart = current.pos;
+      current.moves = [...current.moves, result.san];
+      current.last = data.move;
+      loadPosition(result.position, current);
     } else {
-      scanner.moves = [];
-      scanner.last = scanner.branchStart = null;
-      loadPosition(result);
+      current.moves = [];
+      current.last = current.branchStart = null;
+      loadPosition(result, current);
+    }
+    if (page === "scanner" && scanner === current) {
+      status("");
+      if (current === scannerHome) scheduleScannerAnalysis();
+      else if (route === "move") queueAnalysis();
     }
   } catch (error) {
-    if (page === "scanner") status(error.message);
+    if (page === "scanner" && scanner === current) status(error.message);
   } finally {
     moveBusy = false;
     render();
@@ -127,13 +143,14 @@ function cropPoint(event) {
     y:Math.max(0, Math.min(canvas.height, Math.round((event.clientY - bounds.top) * canvas.height / bounds.height)))};
 }
 
-async function scanBoard(turn, analyze) {
+async function scanBoard(turn) {
   if (scanBusy || moveBusy) return;
-  if (!area || !stream) return selectArea({turn, analyze});
+  const current = scanner;
+  if (!area || !stream) return selectArea({turn});
   const {w,h} = frameSize();
   if (w !== area.frameW || h !== area.frameH) {
     area = null;
-    return selectArea({turn, analyze});
+    return selectArea({turn});
   }
   scanBusy = true;
   status("Reading the board…");
@@ -145,25 +162,33 @@ async function scanBoard(turn, analyze) {
     frame.height = Math.round(area.h * scale);
     frame.getContext("2d").drawImage(video, area.x, area.y, area.w, area.h, 0, 0, frame.width, frame.height);
     const result = await api("scan", {image:frame.toDataURL("image/png").split(",")[1],
-      turn, flipped:scanner.flipped, theme:$("theme").value});
-    remember();
-    scanner.capture = result.capture;
-    scanner.flipped = result.flipped;
-    scanner.compare = false;
-    scanner.moves = [];
-    scanner.last = scanner.branchStart = null;
-    loadPosition(result.position);
-    if (page === "scanner") {
+      turn, flipped:current.flipped, theme:$("theme").value});
+    remember(current);
+    current.capture = result.capture;
+    current.flipped = result.flipped;
+    current.compare = false;
+    current.moves = [];
+    current.last = current.branchStart = null;
+    loadPosition(result.position, current);
+    if (page === "scanner" && scanner === current) {
+      clearAnnotations();
       editMode(false);
       status("");
-      if (analyze) queueAnalysis();
+      scheduleScannerAnalysis();
     }
   } catch (error) {
-    if (page === "scanner") status(error.message);
+    if (page === "scanner" && scanner === current) status(error.message);
   } finally {
     scanBusy = false;
     render();
   }
+}
+
+function selectPalettePiece(piece) {
+  tool = tool === piece ? null : piece;
+  selectedSquare = null;
+  scanner.ply = 0;
+  render();
 }
 
 function renderScanner() {
@@ -171,11 +196,14 @@ function renderScanner() {
   $("side").disabled = moveBusy || scanBusy;
   $("branch-label").textContent = scanner.moves.length ? "What-if · " + scanner.moves.join(" ") : "What-if line";
   $("branch-label").title = $("branch-label").textContent;
-  $("undo").disabled = !scanner.undo.length || moveBusy;
-  $("reset").disabled = !scanner.moves.length || moveBusy;
+  $("undo").disabled = !scanner.undo.length || moveBusy || scanBusy;
+  $("reset").disabled = !scanner.moves.length || moveBusy || scanBusy;
   for (const id of ["scan", "select-area", "white", "black"]) $(id).disabled = scanBusy || moveBusy;
   $("remove").setAttribute("aria-pressed", String(tool === "remove"));
-  for (const button of $("palette").children) button.setAttribute("aria-pressed", String(button.dataset.piece === tool));
+  for (const button of $("palette").children) {
+    button.disabled = moveBusy || scanBusy;
+    button.setAttribute("aria-pressed", String(button.dataset.piece === tool));
+  }
 }
 
 function wireScanner() {
@@ -203,15 +231,18 @@ function wireScanner() {
     const size = frameSize();
     area = {...cropDraft, frameW:size.w, frameH:size.h};
     $("crop-dialog").close();
-    if (cropAction) scanBoard(cropAction.turn, cropAction.analyze);
+    if (cropAction) scanBoard(cropAction.turn);
     else { status(""); render(); }
   };
   $("close-crop").onclick = () => $("crop-dialog").close();
+  $("crop-dialog").addEventListener("close", () => {
+    if (page === "scanner" && scanner === scannerHome && !scanBusy && !scanner.analysis) scheduleScannerAnalysis();
+  });
   $("change-source").onclick = () => selectArea(cropAction, true);
   $("select-area").onclick = () => selectArea();
-  $("scan").onclick = () => scanBoard(scanner.pos.turn, false);
-  $("white").onclick = () => scanBoard("white", true);
-  $("black").onclick = () => scanBoard("black", true);
+  $("scan").onclick = () => scanBoard(scanner.pos.turn);
+  $("white").onclick = () => scanBoard("white");
+  $("black").onclick = () => scanBoard("black");
   $("side").onchange = event => changePosition("turn", {turn:event.target.value});
   $("compare").onclick = () => { scanner.compare = !scanner.compare; render(); };
   $("close-capture").onclick = () => { scanner.compare = false; render(); };
@@ -221,6 +252,7 @@ function wireScanner() {
     invalidate(scanner);
     status("");
     render();
+    if (scanner === scannerHome) scheduleScannerAnalysis();
   };
   $("reset").onclick = () => {
     if (!scanner.branchStart) return;
@@ -229,7 +261,8 @@ function wireScanner() {
     scanner.moves = [];
     scanner.last = scanner.branchStart = null;
     render();
-    queueAnalysis();
+    if (scanner === scannerHome) scheduleScannerAnalysis();
+    else queueAnalysis();
   };
   $("edit-toggle").onclick = () => editMode(!editing);
   $("done-edit").onclick = () => editMode(false);
@@ -244,11 +277,7 @@ function wireScanner() {
     button.dataset.piece = piece;
     button.setAttribute("aria-label", "Place " + pieceLabel(piece));
     button.append(pieceImage(piece));
-    button.onclick = () => {
-      tool = tool === piece ? null : piece;
-      selectedSquare = null;
-      render();
-    };
+    button.onclick = event => { if (event.detail === 0) selectPalettePiece(piece); };
     $("palette").append(button);
   }
   $("clear").onclick = () => changePosition("position", {fen:"8/8/8/8/8/8/8/8 " + scanner.pos.turn[0] + " - - 0 1"});

@@ -12,6 +12,7 @@
   <script src="/js/review.js" defer></script>
   <script src="/js/play.js" defer></script>
   <script src="/js/puzzles.js" defer></script>
+  <script src="/js/coach.js" defer></script>
   <script src="/js/library.js" defer></script>
   <script src="/js/app.js" defer></script>
 </head>
@@ -62,6 +63,7 @@
       <a href="#scanner" data-page="scanner"><svg class="icon"><use href="#i-scan"/></svg><span>Scanner</span></a>
       <a href="#games" data-page="games"><svg class="icon"><use href="#i-chart"/></svg><span>Game Review</span></a>
       <a href="#puzzles" data-page="puzzles"><svg class="icon"><use href="#i-puzzle"/></svg><span>Puzzles</span></a>
+      <a href="#coach" data-page="coach"><svg class="icon"><use href="#i-bulb"/></svg><span>Coach</span></a>
     </nav>
     <div class="engine" id="engine" title="Starting Leela"><i></i><span>Starting Leela</span></div>
   </header>
@@ -84,6 +86,7 @@
             </div>
           </div>
           <div class="board-stage">
+            <div id="palette" class="palette" role="group" aria-label="Piece palette" hidden></div>
             <div id="eval-bar-wrap" class="eval-bar-wrap" hidden aria-label="Evaluation bar">
               <svg id="eval-bar-svg" class="eval-bar-svg" viewBox="0 0 24 400" preserveAspectRatio="none" aria-hidden="true">
                 <rect x="0" y="0" width="24" height="400" fill="#1b1f28"></rect>
@@ -110,10 +113,17 @@
             <button id="rev-next-key" type="button" aria-label="Next key move" title="Next key move"><svg class="icon"><use href="#i-next2"/></svg></button>
             <button id="rev-last" type="button" aria-label="End of game" title="End of game"><svg class="icon"><use href="#i-last"/></svg></button>
           </div>
+          <div id="coach-transport" class="board-footer coach-transport" hidden role="group" aria-label="Coach line navigation">
+            <button id="coach-line-back" type="button" aria-label="Previous move" title="Previous move (←)"><svg class="icon"><use href="#i-prev"/></svg></button>
+            <span id="coach-line-step" class="replay-count" aria-live="polite"></span>
+            <button id="coach-line-forward" type="button" aria-label="Next move" title="Next move (→)"><svg class="icon"><use href="#i-next"/></svg></button>
+            <button id="coach-explain" type="button" aria-pressed="false" aria-controls="coach-explainer"><svg class="icon"><use href="#i-bulb"/></svg>Explain</button>
+          </div>
           <div id="bot-replay" class="board-footer replay-footer" hidden>
             <span class="replay-tag">Replay</span>
             <span id="bot-replay-label"></span>
             <span class="spacer"></span>
+            <button id="bot-replay-analyze" type="button"><svg class="icon"><use href="#i-search"/></svg>Analyze</button>
             <button id="bot-live" type="button"><svg class="icon"><use href="#i-undo"/></svg>Back to game</button>
           </div>
           <div id="play-footer" class="board-footer play-dock" hidden>
@@ -139,6 +149,7 @@
             <header class="side-head">
               <div class="side-title">
                 <a id="back-games" class="backlink" href="#games" hidden>← Back to games</a>
+                <a id="back-bot-analysis" class="backlink" href="#play" hidden>← Back to game</a>
                 <h1 id="heading">Scanner</h1>
                 <p id="subtitle" hidden></p>
               </div>
@@ -171,7 +182,6 @@
                   <h2>Edit position</h2>
                   <button id="done-edit" class="ghost" type="button"><svg class="icon"><use href="#i-check"/></svg>Done</button>
                 </div>
-                <div id="palette" class="palette" aria-label="Piece palette"></div>
                 <div class="row wrap">
                   <button id="remove" type="button" aria-pressed="false"><svg class="icon"><use href="#i-x"/></svg>Remove piece</button>
                   <button id="clear" type="button"><svg class="icon"><use href="#i-trash"/></svg>Clear board</button>
@@ -218,7 +228,7 @@
                   <details id="options" class="section options">
                     <summary><svg class="icon"><use href="#i-sliders"/></svg>Settings &amp; legal moves</summary>
                     <div class="options-body">
-                      <label class="field-row">Vision model <select id="theme"></select></label>
+                      <label id="vision-model" class="field-row">Vision model <select id="theme"></select></label>
                       <label class="field-row">Search time <select id="speed"><option value="quick">Quick</option><option value="standard" selected>Standard</option><option value="deep">Deep</option></select></label>
                       <button id="legal-toggle" type="button" aria-expanded="false">Show legal moves</button>
                       <div id="legal" class="move-list" hidden></div>
@@ -238,17 +248,28 @@
                   <div class="elo-scale"><span>400</span><span>1000</span><span>1800</span><span>Max</span></div>
                 </div>
                 <div class="field-row tc-row">
-                  <span class="inline-field"><svg class="icon"><use href="#i-clock"/></svg>Time</span>
-                  <div id="bot-time" class="chip-group" role="group" aria-label="Time control">
-                    <button type="button" data-tc="" aria-pressed="true" title="No clock">&#8734;</button>
-                    <button type="button" data-tc="60+0" aria-pressed="false" title="Bullet 1 minute">1+0</button>
-                    <button type="button" data-tc="120+1" aria-pressed="false" title="Bullet 2 | 1">2+1</button>
-                    <button type="button" data-tc="180+2" aria-pressed="false" title="Blitz 3 | 2">3+2</button>
-                    <button type="button" data-tc="300+0" aria-pressed="false" title="Blitz 5 minutes">5+0</button>
-                    <button type="button" data-tc="600+0" aria-pressed="false" title="Rapid 10 minutes">10+0</button>
-                    <button type="button" data-tc="900+10" aria-pressed="false" title="Rapid 15 | 10">15+10</button>
-                  </div>
+                  <label class="inline-field" for="bot-time"><svg class="icon"><use href="#i-clock"/></svg>Time control</label>
+                  <select id="bot-time" aria-describedby="bot-time-next">
+                    <option value="">Untimed</option>
+                    <optgroup label="Bullet">
+                      <option value="60+0">Bullet 1+0</option>
+                      <option value="120+1">Bullet 2+1</option>
+                    </optgroup>
+                    <optgroup label="Blitz">
+                      <option value="180+0">Blitz 3+0</option>
+                      <option value="180+2">Blitz 3+2</option>
+                      <option value="300+0">Blitz 5+0</option>
+                    </optgroup>
+                    <optgroup label="Rapid">
+                      <option value="600+0">Rapid 10+0</option>
+                      <option value="900+10">Rapid 15+10</option>
+                    </optgroup>
+                    <optgroup label="Classical">
+                      <option value="1800+0">Classical 30+0</option>
+                    </optgroup>
+                  </select>
                 </div>
+                <p id="bot-time-next" class="subtle" hidden>Applies when you start a new game.</p>
                 <div class="field-row">
                   <span class="inline-field">Play as</span>
                   <div class="segmented" role="group" aria-label="Your color">
@@ -265,6 +286,7 @@
                     <span class="switch-label">Insights</span>
                     <span class="switch-track" aria-hidden="true"><span class="switch-thumb"></span></span>
                   </button>
+                  <a id="bot-coach-link" class="text-link" href="#coach" hidden>Train mistakes</a>
                 </div>
                 <div id="bot-insights-panel" class="insights-panel" hidden>
                   <div id="insights-verdict-wrap" class="insights-verdict-wrap">
@@ -290,7 +312,7 @@
                   <h2>Moves</h2>
                   <label class="check-toggle" title="Show the evaluation bar beside the board"><input id="bot-eval-toggle" type="checkbox" checked> Eval bar</label>
                 </div>
-                <div class="review-graph-wrap bot-graph-wrap">
+                <div id="bot-graph-wrap" class="review-graph-wrap bot-graph-wrap">
                   <svg id="bot-graph" class="review-graph" viewBox="0 0 400 84" preserveAspectRatio="none" aria-label="Match advantage timeline"></svg>
                 </div>
                 <div id="bot-movelist" class="bot-movelist"></div>
@@ -298,6 +320,40 @@
               </section>
 
               <!-- Puzzles -->
+              <section id="personal-coach" class="section personal-coach" hidden>
+                <div class="section-head">
+                  <h2 id="coach-lesson-title">Practice</h2>
+                  <span id="coach-lesson-kind" class="badge badge-blue" hidden></span>
+                </div>
+                <p id="coach-source" class="subtle" hidden></p>
+                <p id="coach-message" role="status" aria-live="polite"></p>
+                <p id="coach-prompt" class="subtle" hidden></p>
+                <p id="coach-insight" class="coach-insight" hidden></p>
+                <div id="coach-explainer" class="coach-explainer" hidden>
+                  <p id="coach-move-reason" aria-live="polite"></p>
+                  <button id="coach-key-move" type="button" hidden>Show key move</button>
+                </div>
+                <div id="coach-line" class="coach-line" role="group" aria-label="Recommended continuation" hidden></div>
+                <div class="coach-actions">
+                  <button id="coach-reveal" type="button">Show solution</button>
+                  <button id="coach-previous" type="button" hidden>Previous position</button>
+                  <button id="coach-next" class="primary" type="button">Next position</button>
+                  <button id="coach-related" type="button" hidden>Try a similar position</button>
+                  <button id="coach-test" type="button" hidden>Test this pattern vs bot</button>
+                  <button id="coach-spar" type="button" hidden>Play it out vs bot</button>
+                  <button id="coach-stop" type="button" hidden>Back to lesson</button>
+                  <button id="coach-retry" type="button" hidden>Retry bot move</button>
+                </div>
+                <a id="coach-play" class="text-link" href="#play" hidden>Play a game to add positions</a>
+                <a id="coach-all" class="text-link" href="#coach" hidden>All practice</a>
+              </section>
+              <section id="personal-coach-progress" class="section personal-coach" hidden>
+                <div class="section-head"><h2>Your practice</h2></div>
+                <p id="coach-progress" class="subtle"></p>
+                <div id="coach-focus" class="tag-list"></div>
+                <ul id="coach-game-patterns" class="coach-game-patterns" hidden></ul>
+              </section>
+
               <section id="puzzle-mode-panel" class="section" hidden>
                 <div id="puzzle-modes" class="mode-tabs" role="tablist" aria-label="Puzzle mode">
                   <button type="button" role="tab" data-pmode="adaptive" aria-selected="true" title="Adapts to your rating and weak themes, and brings back puzzles you missed"><svg class="icon"><use href="#i-spark"/></svg>Adaptive</button>

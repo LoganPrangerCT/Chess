@@ -25,6 +25,7 @@ function makeBotState(pos) {
     timeChoice: "",
     tc: null,
     clock: null,
+    analysisPausedAt: null,
     times: [],
     turnStarted: performance.now(),
     key: "bot-" + Date.now(),
@@ -61,25 +62,50 @@ function botDisplayState() {
   return verdict ? {pos: verdict.trial_position, last: verdict.trial_move} : {pos: bot.pos, last: bot.last};
 }
 
+function renderBotMovePreview(badge) {
+  if (page !== "play") return;
+  const verdict = bot.insights.verdicts.get(Number(badge?.dataset.bestPly));
+  const preview = moveHintArrows(verdict).length > 0 && bot.replay !== Number(badge?.dataset.bestPly);
+  if (!preview && !$("board").hasAttribute("data-bot-preview")) return;
+  const position = preview ? verdict.trial_position : botDisplayState().pos;
+  renderBoard(bot, position, preview ? verdict : null);
+  $("turn-label").textContent = preview ? "Move preview" : bot.replay !== null ? "Move replay" : botResultText();
+  $("turn-dot").classList.toggle("black", position.turn === "black");
+  $("check-badge").hidden = !position.in_check;
+}
+
 function botOver() {
   return Boolean(bot && (bot.resigned || bot.clock?.flagged || bot.pos.outcome?.over));
 }
 
-function parseTc(text) {
+function selectedTimeControl() {
+  const option = $("bot-time").selectedOptions[0];
+  const text = option.value;
   if (!text) return null;
   const [base, inc] = text.split("+").map(Number);
-  return {text, base: base * 1000, inc: inc * 1000, label: base / 60 + "+" + inc};
+  return {text, base: base * 1000, inc: inc * 1000, label: option.label};
 }
 
 function makeClock(tc) {
   return tc ? {base: tc.base, inc: tc.inc, remaining: {white: tc.base, black: tc.base}, running: null, since: 0, flagged: null} : null;
 }
 
-function clockLeft(color) {
+function setBotAnalysisPaused(paused) {
+  if (paused && bot.analysisPausedAt === null) {
+    bot.analysisPausedAt = performance.now();
+  } else if (!paused && bot.analysisPausedAt !== null) {
+    const elapsed = performance.now() - bot.analysisPausedAt;
+    bot.turnStarted += elapsed;
+    if (bot.clock?.running) bot.clock.since += elapsed;
+    bot.analysisPausedAt = null;
+  }
+}
+
+function clockLeft(color, at = performance.now()) {
   const clock = bot?.clock;
   if (!clock) return null;
   let left = clock.remaining[color];
-  if (clock.running === color) left -= performance.now() - clock.since;
+  if (clock.running === color) left -= (bot.analysisPausedAt ?? at) - clock.since;
   return Math.max(0, left);
 }
 
@@ -89,11 +115,7 @@ function clockMoved(color, at = performance.now()) {
   bot.turnStarted = at;
   const clock = bot.clock;
   if (!clock || clock.flagged) return;
-  if (clock.running === color && clock.remaining[color] - (at - clock.since) <= 0) {
-    flagGame(color);  // the move landed after the flag fell
-    return;
-  }
-  if (clock.running === color) clock.remaining[color] = Math.max(0, clock.remaining[color] - (at - clock.since)) + clock.inc;
+  clock.remaining[color] = clockLeft(color, at) + clock.inc;
   clock.running = botOver() ? null : otherSide(color);
   clock.since = at;
 }
@@ -128,22 +150,18 @@ function botResultCode() {
   return bot.pos.outcome?.result || "*";
 }
 
-// Thinking time for timed games: spend more in complex middlegames, little in the opening or when low.
 function botThinkMs() {
   if (!bot.clock) return 1000;
-  const color = otherSide(bot.playerColor);
-  const left = clockLeft(color);
+  const left = clockLeft(otherSide(bot.playerColor));
   const legal = bot.pos.legal.length;
-  if (legal <= 1) return 250;
   const ply = bot.moves.length;
-  const movesLeft = Math.max(18, 40 - ply / 2);
-  let base = left / movesLeft + bot.clock.inc * 0.7;
-  if (ply < 8) base *= 0.35;
-  base *= 0.75 + Math.min(legal, 40) / 80;
-  const gauss = Math.sqrt(-2 * Math.log(Math.random() || 1e-9)) * Math.cos(2 * Math.PI * Math.random());
-  let think = base * Math.exp(gauss * 0.45);
-  if (left < 5000) think = Math.min(think, 350 + Math.random() * 300);
-  return Math.max(180, Math.min(think, left * 0.25));
+  const movesLeft = Math.max(22, 42 - ply / 3);
+  const budget = left / movesLeft + bot.clock.inc * 0.65;
+  const complexity = ply < 8 ? 0.28 : 0.7 + Math.min(legal, 40) / 60;
+  const variation = 0.55 + 1.4 * Math.random() ** 2;
+  const think = legal <= 1 ? 140 + Math.random() * 280 : budget * complexity * variation;
+  const maxWait = left * (left < 10000 ? 0.08 : 0.15);
+  return Math.min(Math.max(100, think), maxWait);
 }
 
 function botGamePayload() {
@@ -170,7 +188,7 @@ async function saveBotGame(keepalive = false) {
 }
 
 function tickClocks() {
-  if (!bot?.clock) return;
+  if (!bot?.clock || bot.analysisPausedAt !== null) return;
   const clock = bot.clock;
   const humanPending = clock.running === bot.playerColor && bot.pendingMoveAt != null;
   if (clock.running && !clock.flagged && !humanPending && clockLeft(clock.running) <= 0) {
@@ -280,8 +298,15 @@ function renderInsightsPanel() {
 }
 
 function renderBotPanels() {
-  $("bot-rating-badge").textContent = (bot.nextRating !== bot.rating ? "Next game · " : "") + ratingLabel(bot.nextRating);
-  syncGroupAttr("#bot-time button", "aria-pressed", button => button.dataset.tc, bot.timeChoice);
+  const badge = $("bot-rating-badge");
+  badge.textContent = (bot.nextRating !== bot.rating ? "Next game · " : "") + ratingLabel(bot.nextRating);
+  badge.title = bot.nextRating === "max"
+    ? "Full-strength Leela search"
+    : isHumanLevel(bot.nextRating)
+      ? "Lichess-scale Maia prior regularized by Leela evaluation"
+      : "Leela evaluation-scaled difficulty (Lichess-scale anchor)";
+  $("bot-time").value = bot.timeChoice;
+  $("bot-time-next").hidden = bot.timeChoice === (bot.tc?.text ?? "");
   $("bot-elo-slider").value = bot.nextRating === "max" ? "2650" : String(bot.nextRating);
   syncGroupAttr("#bot-setup-panel .segmented button", "aria-pressed", button => button.dataset.color, bot.sideChoice);
 
@@ -298,10 +323,13 @@ function renderBotPanels() {
   $("bot-redo").title = bot.clock ? "Redo is off in timed games" : "Restore the last takeback (Ctrl+Shift+Z)";
   $("bot-resign").disabled = bot.busy || over || !bot.moves.length;
   $("bot-review").disabled = bot.busy || Boolean(bot.reviewPending) || !bot.moves.length;
-  $("bot-analyze").disabled = bot.busy;
+  $("bot-analyze").disabled = $("bot-replay-analyze").disabled = bot.busy;
 
-  renderBotGraph();
-  if (bot.insights.active) renderInsightsPanel();
+  $("bot-graph-wrap").hidden = !bot.insights.active;
+  if (bot.insights.active) {
+    renderBotGraph();
+    renderInsightsPanel();
+  }
 
   if ($("bot-eval-toggle").checked) {
     const replayVerdict = bot.replay !== null ? bot.insights.verdicts.get(bot.replay) : null;
@@ -315,6 +343,12 @@ function renderBotPanels() {
   const focusedPly = document.activeElement?.dataset.bestPly;
   const bestDetail = $("best-detail");
   let replayDetail = "";
+  let hoveredBadge = null;
+  function updateBadgePreview(focusedBadge = moveList.querySelector(".best-chip:focus")) {
+    const badge = hoveredBadge ?? focusedBadge;
+    bestDetail.textContent = badge?.getAttribute("aria-description") ?? replayDetail;
+    renderBotMovePreview(hoveredBadge);
+  }
   if (!bot.sans.length) {
     bestDetail.textContent = "";
     moveList.replaceChildren(element("p", "empty", "No moves yet"));
@@ -330,7 +364,7 @@ function renderBotPanels() {
         const verdict = bot.insights.active ? bot.insights.verdicts.get(ply) : null;
         const vGrade = gradeOf(verdict);
         const chipCls = vGrade?.class || null;
-        if (verdict && botChipClasses.has(chipCls)) {
+        if (verdict && (botChipClasses.has(chipCls) || verdict.mate_line?.length)) {
           const meta = clsMeta[chipCls];
           const badge = gradeBadge(chipCls, {tag: "button", className: "best-chip"});
           badge.dataset.bestPly = ply;
@@ -345,10 +379,15 @@ function renderBotPanels() {
           const detail = reason + (continuation ? " · " + continuation : "");
           if (bot.replay === ply) replayDetail = detail;
           badge.setAttribute("aria-description", detail);
-          badge.onfocus = badge.onpointerenter = () => { bestDetail.textContent = detail; };
-          badge.onblur = () => { bestDetail.textContent = replayDetail; };
+          badge.onfocus = () => updateBadgePreview(badge);
+          badge.onblur = () => updateBadgePreview(null);
+          badge.onpointerenter = () => {
+            hoveredBadge = badge;
+            updateBadgePreview();
+          };
           badge.onpointerleave = () => {
-            if (document.activeElement !== badge) bestDetail.textContent = replayDetail;
+            if (hoveredBadge === badge) hoveredBadge = null;
+            updateBadgePreview();
           };
           badge.onclick = () => showBotReplay(ply);
           cell.append(badge);
@@ -359,14 +398,16 @@ function renderBotPanels() {
     }
     const atEnd = moveList.scrollHeight - moveList.scrollTop - moveList.clientHeight < 12;
     moveList.replaceChildren(...pairs);
-    bestDetail.textContent = replayDetail;
     if (atEnd && bot.replay === null) moveList.scrollTop = moveList.scrollHeight;
+    hoveredBadge = moveList.querySelector(".best-chip:hover");
     if (focusedPly) moveList.querySelector('[data-best-ply="' + focusedPly + '"]')?.focus({preventScroll:true});
+    updateBadgePreview();
   }
 }
 
 async function requestBotMove() {
   const gid = bot.gameId;
+  const color = otherSide(bot.playerColor);
   const started = performance.now();
   const thinkMs = botThinkMs();
   bot.busy = true;
@@ -381,11 +422,16 @@ async function requestBotMove() {
     const remainingDelay = Math.max(0, thinkMs - (performance.now() - started));
     if (remainingDelay > 0) await new Promise(resolve => setTimeout(resolve, remainingDelay));
     if (bot.gameId !== gid) return;
+    const movedAt = performance.now();
+    if (bot.clock?.running === color && clockLeft(color, movedAt) <= 0) {
+      flagGame(color);
+      return;
+    }
     bot.pos = result.position;
     bot.moves = [...bot.moves, result.move];
     bot.sans = [...bot.sans, result.san];
     bot.last = result.move;
-    clockMoved(otherSide(bot.playerColor));
+    clockMoved(color, movedAt);
     if (botOver()) saveBotGame();
     if (result.pre_white && bot.evalHistory.length === bot.moves.length - 1) {
       bot.evalHistory = [...bot.evalHistory, {wp: result.pre_white_wp, score: result.pre_white}];
@@ -499,7 +545,7 @@ async function playBotUserMove(uci) {
   bot.insights.top3Lines = null;
   const gid = bot.gameId;
   const movedAt = performance.now();
-  if (bot.clock?.running === bot.playerColor && clockLeft(bot.playerColor) <= 0) {
+  if (bot.clock?.running === bot.playerColor && clockLeft(bot.playerColor, movedAt) <= 0) {
     flagGame(bot.playerColor);
     return;
   }
@@ -567,10 +613,14 @@ function startBotGame() {
   bot.busy = false;
   bot.resigned = null;
   bot.premove = null;
-  bot.tc = parseTc(bot.timeChoice);
+  bot.tc = selectedTimeControl();
   bot.clock = makeClock(bot.tc);
   bot.times = [];
   bot.turnStarted = performance.now();
+  if (bot.clock) {
+    bot.clock.running = "white";
+    bot.clock.since = bot.turnStarted;
+  }
   bot.key = "bot-" + Date.now();
   bot.savedSig = null;
   bot.insights.lastVerdict = null;
@@ -714,6 +764,17 @@ async function openBotReview() {
   }
 }
 
+function openBotAnalysis() {
+  if (bot.busy) return;
+  const {pos, last} = botDisplayState();
+  botAnalysis = {
+    ...makeView(pos), last, flipped:bot.flipped, gameId:bot.gameId,
+    moves:[], undo:[], autoAnalyze:true
+  };
+  history.pushState({botAnalysis:true}, "", "#bot-analysis");
+  setPage();
+}
+
 function wirePlay() {
   $("bot-review").onclick = openBotReview;
   $("bot-insights").onclick = () => toggleInsights();
@@ -731,33 +792,21 @@ function wirePlay() {
     status(botResultText());
     render();
   };
-  $("bot-analyze").onclick = () => {
-    if (bot.busy) return;
-    remember();
-    scanner.compare = false;
-    scanner.capture = null;
-    scanner.moves = [];
-    scanner.branchStart = null;
-    scanner.last = bot.last;
-    scanner.flipped = bot.flipped;
-    editing = false;
-    tool = null;
-    loadPosition(bot.pos);
-    scanner.autoAnalyze = true;
-    location.hash = "scanner";
+  $("bot-analyze").onclick = $("bot-replay-analyze").onclick = openBotAnalysis;
+  $("back-bot-analysis").onclick = event => {
+    if (!history.state?.botAnalysis || event.ctrlKey || event.metaKey || event.shiftKey || event.altKey) return;
+    event.preventDefault();
+    history.back();
   };
   $("bot-eval-toggle").onchange = render;
-  for (const button of document.querySelectorAll("#bot-time button")) {
-    button.onclick = () => {
-      bot.timeChoice = button.dataset.tc;
-      if (!bot.moves.length && !bot.busy) {
-        bot.tc = parseTc(bot.timeChoice);
-        bot.clock = makeClock(bot.tc);
-        bot.turnStarted = performance.now();
-      }
-      render();
-    };
-  }
+  $("bot-time").onchange = event => {
+    bot.timeChoice = event.target.value;
+    if (!bot.moves.length && !bot.busy && !bot.clock?.running && !botOver()) {
+      bot.tc = selectedTimeControl();
+      bot.clock = makeClock(bot.tc);
+    }
+    render();
+  };
   setInterval(tickClocks, 100);
   window.addEventListener("pagehide", () => saveBotGame(true));
   $("bot-elo-slider").oninput = event => {

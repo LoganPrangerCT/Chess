@@ -10,7 +10,7 @@ from chess_core import game_outcome, position
 from engine import ANALYSIS_TIMES, LEELA, score_text, terminal_row
 from grading import grade_move, is_sacrifice, win_percent
 from rating import nearest_rating
-from review_engine import played_move_row
+from review_engine import opponent_mate_line, played_move_row
 from training import load_book, tablebase_verdict
 
 
@@ -210,4 +210,5 @@ def coach_check(board, move, *, search=LEELA, previous_win_loss=0.0, player_rati
         "post_white": score_text(post_row["score"].white()),
         "post_white_wp": win_percent(post_row, chess.WHITE),
         "responses": responses,
+        "mate_line": opponent_mate_line(after, move, after_row, played_row),
     }

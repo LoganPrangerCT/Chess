@@ -8,29 +8,18 @@ moves a player of that rating would actually choose. We use it to
 * estimate the playing strength shown in a game (likelihood of the moves under each net).
 """
 from threading import Lock
-import re
 
 import chess
 import chess.engine
 
-from engine import ENGINE_DIR, backend_options, popen_lc0
+from engine import ENGINE_DIR, backend_options, parse_policy_stats, popen_lc0
 from rating import MAIA_RATINGS, nearest_rating
 
 MAIA_DIR = ENGINE_DIR / "maia"
-_STAT_RE = re.compile(r"^(\S+)\s+\(\s*\d+\s*\).*?\(P:\s*([\d.]+)%\)")
 
 
 def available():
     return all((MAIA_DIR / f"maia-{r}.pb.gz").exists() for r in MAIA_RATINGS)
-
-
-def _normalize_uci(board, text):
-    """lc0 may print castling as king-takes-rook; map it to standard UCI."""
-    try:
-        # parse_uci maps king-takes-rook castling (e1h1) to standard notation (e1g1).
-        return board.parse_uci(text).uci()
-    except ValueError:
-        return None
 
 
 class Maia:
@@ -72,21 +61,8 @@ class Maia:
 
     def _policy_unlocked(self, board, rating):
         engine = self._load(rating)
-        probs = {}
         with engine.analysis(board, chess.engine.Limit(nodes=1), game=board) as analysis:
-            for info in analysis:
-                text = info.get("string")
-                if not text:
-                    continue
-                match = _STAT_RE.match(text.strip())
-                if match and match.group(1) != "node":
-                    uci = _normalize_uci(board, match.group(1))
-                    if uci:
-                        probs[uci] = float(match.group(2)) / 100.0
-        total = sum(probs.values())
-        if total <= 0:
-            return {}
-        return {uci: p / total for uci, p in probs.items()}
+            return parse_policy_stats(board, analysis)
 
     def policy(self, board, rating):
         """Probability that a player of ``rating`` plays each legal move."""

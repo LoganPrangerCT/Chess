@@ -8,11 +8,14 @@ import time
 import unittest
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
+from threading import Event
 from unittest.mock import patch
 
 import chess
 import zstandard
 
+import training
+from coach_lessons import lesson_feedback
 from puzzles import LICHESS_URL, PuzzleStore, download_lichess, tag_themes
 
 
@@ -96,6 +99,52 @@ class PuzzleStoreTests(unittest.TestCase):
         self.assertEqual((stats["rating"], stats["rd"], stats["history"]), (1200, 350, []))
         self.assertEqual((stats["total_attempts"], stats["due_count"], stats["lichess_count"]), (0, 0, 0))
 
+    def test_review_cache_expires_after_a_day_and_reuses_background_work(self):
+        nodes = training._nodes_from_uci_list(["e2e4"])
+        report = {"moves": [], "summary": {}}
+        with (patch.object(training, "store", return_value=self.store),
+              patch.object(training, "persist_review"),
+              patch.object(training, "_analyze_review", return_value=report) as analyze):
+            with patch("puzzles.time.time", return_value=100_000):
+                training._cached_review(nodes, background=True)
+            with patch("puzzles.time.time", return_value=186_399):
+                result = training.full_review({"moves": ["e2e4"], "title": "Reopened", "include_nodes": True})
+                self.assertEqual(result["title"], "Reopened")
+                self.assertEqual(len(result["nodes"]), 2)
+                analyze.assert_called_once()
+                training.full_review({"moves": ["e2e4"], "result": "1/2-1/2"})
+                training.full_review({"moves": ["d2d4"]})
+                self.assertEqual(analyze.call_count, 3)
+            with patch("puzzles.time.time", return_value=186_400):
+                training.full_review({"moves": ["e2e4"]})
+                self.assertEqual(analyze.call_count, 4)
+
+    def test_simultaneous_requests_share_an_inflight_review(self):
+        nodes = training._nodes_from_uci_list(["e2e4"])
+        first_started, second_checked_cache = Event(), Event()
+        cached = self.store.get_cached_review
+
+        def lookup(key):
+            result = cached(key)
+            if first_started.is_set():
+                second_checked_cache.set()
+            return result
+
+        def analyze(*args, **kwargs):
+            first_started.set()
+            self.assertTrue(second_checked_cache.wait(3))
+            return {"moves": [], "summary": {}}
+
+        with (patch.object(self.store, "get_cached_review", side_effect=lookup),
+              patch.object(training, "store", return_value=self.store),
+              patch.object(training, "_analyze_review", side_effect=analyze) as engine,
+              ThreadPoolExecutor(max_workers=2) as workers):
+            first = workers.submit(training._cached_review, nodes, background=True)
+            self.assertTrue(first_started.wait(3))
+            second = workers.submit(training._cached_review, nodes)
+            self.assertEqual(first.result(timeout=3), second.result(timeout=3))
+            engine.assert_called_once()
+
     def test_save_game_upsert_and_review_reset(self):
         later = self.save_game(played_at="2026-01-02T00:00:00Z", meta={"bot": "Engine"})
         early = self.save_game("archive", source="chesscom", player_color=None, played_at=1767225600)
@@ -133,10 +182,116 @@ class PuzzleStoreTests(unittest.TestCase):
         self.assertEqual(puzzle["themes"], ["endgame", "fork"])
         self.assertEqual(puzzle["meta"], {
             "played": "e3c2", "played_san": "Nc2", "best_san": "Nd5", "class": "blunder",
-            "explanation": "The knight can fork.", "game_id": 1, "ply": 1,
+            "explanation": "The knight can fork.", "game_id": 1, "ply": 1, "line": ["e3d5"], "reply": None,
         })
         self.assertEqual(self.store.next_puzzle()["id"], puzzle_id)
         self.assertIsNone(self.store.next_puzzle("mine", exclude=[puzzle_id]))
+
+    def test_coach_hides_solution_and_schedules_retry(self):
+        game_id = self.save_game(moves=["a2a3"])
+        self.store.add_game_puzzles(game_id, [{
+            "ply": 1, "mover": "white", "class": "mistake", "uci": "a2a3", "san": "a3",
+            "best_move": "g1f3", "best_san": "Nf3", "explanation": "Develop a knight.",
+            "pv": [{"move": "g1f3"}, {"move": "d7d5"}],
+        }], [chess.STARTING_FEN], "white")
+        self.store.mark_reviewed(game_id)
+        with patch.object(training, "store", return_value=self.store):
+            with patch("puzzles.time.time", return_value=100_000):
+                lesson = training.coach_next({})["lesson"]
+                self.assertEqual(lesson["theme"], "development")
+                self.assertNotIn("solution", lesson)
+                self.assertNotIn("meta", lesson)
+                revealed = training.coach_answer({"id": lesson["id"]})
+                self.assertFalse(revealed["accepted"])
+                self.assertIn("develops your knight", revealed["insight"])
+                self.assertEqual([step["san"] for step in revealed["line"]], ["Nf3", "d5"])
+                self.assertIsNone(training.coach_next({"game_key": "bot-1"})["lesson"])
+                training.coach_answer({"id": lesson["id"]})
+
+            with patch("puzzles.time.time", return_value=revealed["next_due"] + 1):
+                due = training.coach_next({})["lesson"]
+                self.assertTrue(due["due"])
+                solved = training.coach_answer({"id": due["id"], "move": "g1f3"})
+                self.assertTrue(solved["accepted"])
+                self.assertEqual(solved["next_due"], revealed["next_due"] + 1 + 86400)
+        attempts = self.store._db.execute("SELECT COUNT(*) FROM attempts WHERE mode = 'coach'").fetchone()[0]
+        self.assertEqual(attempts, 2)
+        self.assertEqual(self.store.stats()["total_attempts"], 0)
+        self.assertEqual(self.store.stats()["rating"], 1200)
+
+    def test_coach_finds_a_different_position_with_the_same_motif(self):
+        puzzle_id, _ = self.add_game_puzzle()
+        archive = self.write_archive([("same", 1200, "fork"), ("other", 1200, "skewer")])
+        self.store.import_lichess(archive)
+        self.store.record_result(puzzle_id, True, rated=False, mode="coach")
+        for i in range(20):
+            self.store.record_result(f"unrelated-{i}", False, rated=False, themes=[f"unrelated{i}", "short"])
+        with patch.object(training, "store", return_value=self.store):
+            result = training.coach_next({"theme": "fork"})
+            related = result["lesson"]
+            solved = training.coach_answer({"id": related["id"], "move": "e7e5", "game_test": True})
+        self.assertEqual((related["source"], related["id"], related["theme"]), ("lichess", "Lsame", "fork"))
+        self.assertEqual(result["progress"]["focus"][0]["theme"], "fork")
+        with patch("puzzles.time.time", return_value=solved["next_due"] + 1):
+            self.assertIsNone(self.store.next_puzzle("due"))
+        self.assertEqual(self.store.stats()["streak"], 0)
+
+    def test_coach_retries_then_tests_the_follow_up(self):
+        game_id = self.save_game(moves=["a2a3"])
+        self.store.add_game_puzzles(game_id, [{
+            "ply": 1, "mover": "white", "class": "good", "uci": "a2a3", "san": "a3",
+            "best_move": "g1f3", "best_san": "Nf3", "explanation": "Develop a knight.",
+            "pv": [{"move": uci} for uci in ("g1f3", "d7d5", "d2d4")],
+        }], [chess.STARTING_FEN], "white")
+        with (patch.object(training, "store", return_value=self.store),
+              patch.object(training, "puzzle_check", return_value={"ok": False, "reply": "d7d5"})):
+            lesson = training.coach_next({})["lesson"]
+            retry = training.coach_answer({"id": lesson["id"], "move": "a2a3"})
+            self.assertEqual((retry["state"], retry["hint"]), ("retry", "g1"))
+            self.assertNotIn("line", retry)
+            saved = self.store._db.execute("SELECT attempts, last_result FROM coach_progress").fetchone()
+            self.assertEqual(tuple(saved), (1, 0))
+
+        with patch.object(training, "store", return_value=self.store):
+            continued = training.coach_answer({"id": lesson["id"], "move": "g1f3", "retry": True})
+            self.assertEqual(continued["state"], "continue")
+            self.assertEqual(continued["reply"]["san"], "d5")
+            solved = training.coach_answer({"id": lesson["id"], "step": 2, "move": "d2d4", "assisted": True})
+            self.assertEqual(solved["state"], "done")
+            self.assertTrue(solved["accepted"])
+            self.assertFalse(solved["clean"])
+            self.assertEqual(self.store._db.execute("SELECT attempts FROM coach_progress").fetchone()[0], 1)
+            self.assertIn("leaves that piece on its starting rank", solved["insight"])
+            transfer = training.coach_next({"theme": "development", "fresh": True})["lesson"]
+            self.assertEqual(transfer["source"], "coach")
+            answer = self.store.get_puzzle(transfer["id"])["solution"][0]
+            result = training.coach_answer({"id": transfer["id"], "move": answer, "game_test": True})
+            self.assertTrue(result["clean"])
+
+    def test_coach_scopes_games_and_tracks_a_later_recognition(self):
+        early = self.save_game(moves=["a2a3"], played_at=100)
+        late = self.save_game("later", moves=["g1f3"], played_at=200)
+        review = {"ply": 1, "mover": "white", "best_move": "g1f3", "best_san": "Nf3",
+                  "explanation": "Development", "pv": [{"move": "g1f3"}]}
+        self.store.add_game_puzzles(early, [{**review, "uci": "a2a3", "san": "a3", "class": "mistake"}],
+                                    [chess.STARTING_FEN], "white")
+        self.store.mark_reviewed(early)
+        self.store.add_game_puzzles(late, [{**review, "uci": "g1f3", "san": "Nf3", "class": "best"}],
+                                    [chess.STARTING_FEN], "white")
+        with patch.object(training, "store", return_value=self.store):
+            self.assertEqual(training.coach_next({"game_key": "later"})["progress"]["game_status"], "pending")
+            self.store.mark_reviewed(late)
+            later = training.coach_next({"game_key": "later"})
+            self.assertIsNone(later["lesson"])
+            self.assertEqual(later["progress"]["game_patterns"], [{"theme": "development", "found": 1, "missed": 0}])
+            self.assertEqual(training.coach_next({"game_key": "bot-1"})["lesson"]["id"], f"G{early}-1")
+
+    def test_coach_explains_a_fork_at_the_move_that_sets_it_up(self):
+        board = chess.Board("4k3/3q1p2/8/8/2B5/5N2/8/6K1 w - - 0 1")
+        line = ["c4f7", "e8f7", "f3e5", "f7e7", "e5d7"]
+        result = lesson_feedback(board, {"solution": line, "meta": {}}, None, False)
+        self.assertIn("Ne5+, a fork that takes the queen on d7", result["insight"])
+        self.assertEqual(len(result["line"]), 5)
 
     def test_import_filters_and_reads_header(self):
         archive = self.write_archive([
@@ -208,7 +363,7 @@ class PuzzleStoreTests(unittest.TestCase):
             self.assertTrue(due["due"])
             self.assertEqual(self.store.next_puzzle("due", exclude=["Leasy"]), due)
             with patch("puzzles.random.random", return_value=0):
-                self.assertEqual(self.store.next_puzzle(exclude=["Leasy"]), due)
+                self.assertIsNone(self.store.next_puzzle(exclude=["Leasy"]))
             self.assertEqual(self.store.stats()["due_count"], 1)
         with patch("puzzles.time.time", return_value=now + 1201):
             self.assertEqual(self.store.next_puzzle("mine")["id"], game_id)
@@ -217,6 +372,8 @@ class PuzzleStoreTests(unittest.TestCase):
             self.assertTrue(self.store.next_puzzle("mine")["due"])
             self.assertEqual(self.store.next_puzzle("due")["id"], "Leasy")
             self.assertEqual(self.store.stats()["due_count"], 2)
+            with patch("puzzles.random.random", return_value=0):
+                self.assertEqual(self.store.next_puzzle(exclude=["Leasy"])["id"], game_id)
         for puzzle in (adaptive, rush, due):
             self.assertEqual(set(puzzle), PUZZLE_KEYS)
 

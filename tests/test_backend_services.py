@@ -93,17 +93,29 @@ class BackendServiceTests(unittest.TestCase):
         self.assertEqual(second_grade.classification, "excellent")
         self.assertFalse(second_grade.engine_best)
 
-    def test_coach_keeps_legacy_mate_kind_for_a_blunder(self):
+    def test_coach_and_review_show_only_the_opponents_moves_in_a_mating_line(self):
+        board = chess.Board("1K6/8/8/2k5/5q2/8/8/8 w - - 0 1")
+        played = chess.Move.from_uci("b8a8")
+        game = chess.pgn.Game()
+        game.setup(board)
+        node = game.add_variation(played)
+        reply_line = ["c5c6", "a8a7", "c6c7", "a7a8", "f4a4"]
+        mate_reply = {
+            "pv": [chess.Move.from_uci(uci) for uci in reply_line],
+            "score": chess.engine.PovScore(chess.engine.Mate(3), chess.BLACK),
+        }
+        rows = [[scored("b8c8", -500)], [mate_reply]]
         search = Mock()
-        mate_reply = scored("e7e5", 0)
-        mate_reply["score"] = chess.engine.PovScore(chess.engine.Mate(-3), chess.WHITE)
-        search.lines.side_effect = [[scored("e2e4", 30), scored("d2d4", 0)], [mate_reply]]
+        search.lines.side_effect = rows * 2
         with (patch.object(analysis, "load_book", return_value=None),
               patch.object(analysis, "tablebase_verdict", return_value=None)):
-            result = analysis.coach_check(chess.Board(), chess.Move.from_uci("d2d4"), search=search)
+            result = analysis.coach_check(board, played, search=search)
+        review = review_game([game, node], search=search, estimate_fn=None)
         self.assertEqual(result["grade"]["class"], "blunder")
         self.assertFalse(result["grade"]["engine_best"])
         self.assertTrue(result["grade"]["label"].startswith("Walks into mate"))
+        self.assertEqual(result["mate_line"], reply_line[::2])
+        self.assertEqual(review["moves"][1]["mate_line"], reply_line[::2])
 
     def test_puzzle_alternative_uses_grader_threshold(self):
         board = chess.Board()
@@ -133,19 +145,60 @@ class BackendServiceTests(unittest.TestCase):
         second.close.assert_not_called()
         self.assertEqual(search.status()["status"], "ready")
 
-    def test_bot_samples_maia_before_searching_leela(self):
+    def test_bot_combines_maia_prior_with_leela_eval(self):
         board = chess.Board()
-        best, played = scored("e2e4", 10), scored("d2d4", 0)
+        best, played = scored("e2e4", 20), scored("d2d4", 10)
+        blunder = scored("g2g4", -400)
         calls = Mock()
-        calls.sample.return_value = (played["pv"][0], {})
+        calls.policy.return_value = {"e2e4": 0.50, "d2d4": 0.48, "g2g4": 0.015}
         calls.search.lines.return_value = [best]
-        calls.search.score_move.return_value = played
+        calls.search.score_move.side_effect = [played, blunder]
         with (patch.object(bot_engine.maia_engine, "available", return_value=True),
-              patch.object(bot_engine.maia_engine.MAIA, "choose", calls.sample)):
-            move, _, scored_move, _ = bot_engine.choose_bot_move(board, 1500, search=calls.search)
-        self.assertEqual(move, played["pv"][0])
-        self.assertIs(scored_move, played)
-        self.assertEqual([call[0] for call in calls.mock_calls], ["sample", "search.lines", "search.score_move"])
+              patch.object(bot_engine.maia_engine.MAIA, "policy", calls.policy)):
+            picks = set()
+            for seed in range(25):
+                move, best_row, scored_move, _ = bot_engine.choose_bot_move(
+                    board, 1500, search=calls.search, rng_seed=seed,
+                )
+                picks.add(move.uci())
+                self.assertEqual(best_row, best)
+                self.assertIn(scored_move, (best, played))
+                calls.search.score_move.side_effect = [played, blunder]
+        # Low-prior blunder (< 2%) is filtered out; both sound Maia candidates are sampled.
+        self.assertEqual(picks, {"e2e4", "d2d4"})
+
+    def test_bot_converts_safe_winning_promotion_and_caps_blunders(self):
+        # Position from Game 38 move 44... where a2a1q is winning and c4b3 loses the edge.
+        board = chess.Board("8/8/6P1/3p3K/p1k5/5P2/p7/1b2R3 b - - 0 44")
+        promo = {"pv": [chess.Move.from_uci("a2a1q")], "score": chess.engine.PovScore(chess.engine.Cp(1650), chess.BLACK)}
+        king_stall = {"pv": [chess.Move.from_uci("c4b3")], "score": chess.engine.PovScore(chess.engine.Cp(50), chess.BLACK)}
+        search = Mock()
+        search.lines.return_value = [promo]
+        search.score_move.return_value = king_stall
+        prior = {"a2a1q": 0.14, "c4b3": 0.86}
+        with (patch.object(bot_engine.maia_engine, "available", return_value=True),
+              patch.object(bot_engine.maia_engine.MAIA, "policy", return_value=prior)):
+            promo_hits = sum(
+                bot_engine.choose_bot_move(board, 1300, search=search, rng_seed=seed)[0].uci() == "a2a1q"
+                for seed in range(200)
+            )
+        # Safe winning promotion is converted cleanly (~90%+) rather than wandering with the king.
+        self.assertGreater(promo_hits, 165)
+
+        # Even if a blunder has high Maia prior, blunder mass at 1300 is capped at <= 3%.
+        mid_board = chess.Board()
+        good = scored("e2e4", 20)
+        trap_blunder = scored("d2d4", -450)
+        search2 = Mock()
+        search2.lines.return_value = [good]
+        search2.score_move.return_value = trap_blunder
+        with (patch.object(bot_engine.maia_engine, "available", return_value=True),
+              patch.object(bot_engine.maia_engine.MAIA, "policy", return_value={"e2e4": 0.20, "d2d4": 0.80})):
+            blunders = sum(
+                bot_engine.choose_bot_move(mid_board, 1300, search=search2, rng_seed=seed)[0].uci() == "d2d4"
+                for seed in range(500)
+            )
+        self.assertLessEqual(blunders, 28)  # 3% expected (=15/500), well below raw 80%
 
     def test_engine_gives_up_after_second_crash(self):
         first, second = Mock(), Mock()
@@ -184,6 +237,6 @@ class BackendServiceTests(unittest.TestCase):
               patch("pathlib.Path.read_bytes", autospec=True, side_effect=lambda path: path.stem.encode())):
             web_app.Handler.do_GET(handler)
         handler.body.assert_called_once_with(
-            200, b"core\n;\nboard\n;\nscanner\n;\nreview\n;\nplay\n;\npuzzles\n;\nlibrary\n;\napp",
+            200, b"core\n;\nboard\n;\nscanner\n;\nreview\n;\nplay\n;\npuzzles\n;\ncoach\n;\nlibrary\n;\napp",
             "text/javascript; charset=utf-8",
         )
